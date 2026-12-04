@@ -1,0 +1,182 @@
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import request from '../../request'
+
+const loading = ref(false)
+const proxies = ref([])
+const modules = ref([])
+const dialog = ref(false)
+const saving = ref(false)
+const form = reactive({ id: '', name: '', httpProxy: '', httpsProxy: '', noProxy: '' })
+
+async function load() {
+  loading.value = true
+  try {
+    const res = await request({ url: '/api/devenv/proxy/list' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '读取代理失败')
+      return
+    }
+    proxies.value = res.data?.proxies || []
+    modules.value = res.data?.modules || []
+  } catch (e) {
+    ElMessage.error('读取代理失败：' + (e.message || e))
+  } finally {
+    loading.value = false
+  }
+}
+
+function openDialog(row) {
+  form.id = row?.id || ''
+  form.name = row?.name || ''
+  form.httpProxy = row?.httpProxy || ''
+  form.httpsProxy = row?.httpsProxy || ''
+  form.noProxy = row?.noProxy || ''
+  dialog.value = true
+}
+
+async function save() {
+  if (!form.name.trim()) {
+    ElMessage.warning('代理名称必填')
+    return
+  }
+  saving.value = true
+  try {
+    const res = await request({ url: '/api/devenv/proxy/save', method: 'post', data: { ...form } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '保存失败')
+      return
+    }
+    ElMessage.success('已保存')
+    dialog.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.message || e))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function remove(row) {
+  try {
+    await ElMessageBox.confirm(`删除代理「${row.name}」？用到它的模块会自动变回「不使用代理」。`, '删除', { type: 'warning' })
+  } catch (e) {
+    return
+  }
+  try {
+    const res = await request({ url: '/api/devenv/proxy/delete', method: 'post', data: { id: row.id } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '删除失败')
+      return
+    }
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e))
+  }
+}
+
+async function bind(module, proxyId) {
+  try {
+    const res = await request({ url: '/api/devenv/proxy/module', method: 'post', data: { module, proxyId } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '保存失败')
+      return
+    }
+    const hit = modules.value.find(m => m.key === module)
+    if (hit) hit.proxyId = proxyId
+    ElMessage.success('已保存')
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.message || e))
+  }
+}
+
+function fillDefault() {
+  form.httpProxy = 'http://127.0.0.1:7890'
+  form.httpsProxy = 'http://127.0.0.1:7890'
+  form.noProxy = 'localhost,127.0.0.1'
+}
+
+onMounted(load)
+</script>
+
+<template>
+  <div class="devenv-page">
+    <el-card shadow="never" v-loading="loading">
+      <template #header>
+        <div class="head">
+          <span>代理管理</span>
+          <span class="actions">
+            <el-button size="small" type="primary" @click="openDialog()">新增代理</el-button>
+            <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+          </span>
+        </div>
+      </template>
+
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 12px">
+        这里配的是「命令行代理」：只注入到面板执行的命令（java / flutter / android 工具）和 JDK 下载，不改系统环境变量。
+      </el-alert>
+
+      <el-table :data="proxies" style="width: 100%" empty-text="还没有代理，点右上角「新增代理」">
+        <el-table-column prop="name" label="名称" width="160"></el-table-column>
+        <el-table-column prop="httpProxy" label="HTTP_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
+        <el-table-column prop="httpsProxy" label="HTTPS_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
+        <el-table-column prop="noProxy" label="NO_PROXY" min-width="180" show-overflow-tooltip></el-table-column>
+        <el-table-column label="操作" width="130" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
+            <el-button link type="danger" @click="remove(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header><span>模块使用哪个代理</span></template>
+      <el-table :data="modules" style="width: 100%">
+        <el-table-column prop="label" label="模块" width="220"></el-table-column>
+        <el-table-column label="代理" min-width="320">
+          <template #default="{ row }">
+            <el-select :model-value="row.proxyId" placeholder="不使用代理" clearable style="width: 100%"
+                       @update:model-value="(val) => bind(row.key, val || '')">
+              <el-option label="不使用代理" value=""></el-option>
+              <el-option v-for="p in proxies" :key="p.id" :label="p.name" :value="p.id"></el-option>
+            </el-select>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="tip">选「不使用代理」= 这个模块的命令直连；JDK 下载也会按这里选的代理走。</div>
+    </el-card>
+
+    <el-dialog v-model="dialog" :title="form.id ? '编辑代理' : '新增代理'" width="560px">
+      <el-form label-width="104px">
+        <el-form-item label="名称">
+          <el-input v-model="form.name" placeholder="例如 本机 Clash"></el-input>
+        </el-form-item>
+        <el-form-item label="HTTP_PROXY">
+          <el-input v-model="form.httpProxy" placeholder="http://127.0.0.1:7890"></el-input>
+        </el-form-item>
+        <el-form-item label="HTTPS_PROXY">
+          <el-input v-model="form.httpsProxy" placeholder="http://127.0.0.1:7890"></el-input>
+        </el-form-item>
+        <el-form-item label="NO_PROXY">
+          <el-input v-model="form.noProxy" placeholder="localhost,127.0.0.1,192.168.0.0/16"></el-input>
+        </el-form-item>
+        <el-form-item>
+          <el-button size="small" @click="fillDefault">填入本机 7890</el-button>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialog = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.devenv-page .head { display: flex; align-items: center; justify-content: space-between; }
+.devenv-page .actions { display: flex; gap: 8px; }
+.devenv-page .tip { color: #909399; font-size: 12px; margin-top: 8px; }
+</style>

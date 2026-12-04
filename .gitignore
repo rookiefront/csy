@@ -1,1 +1,3 @@
-.idea
+.idea/
+**/node_modules/
+devenv/ui/node_modules/

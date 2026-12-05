@@ -1,0 +1,425 @@
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import request from '../../request'
+import DirSettings from '../DirSettings.vue'
+
+const loading = ref(false)
+const list = ref([])
+const engine = ref('')
+const toolPath = ref('')
+const launching = ref('')
+const dirItems = ref([])
+
+// 已连接设备 / 无线调试
+const devices = ref([])
+const adbPath = ref('')
+const devicesLoading = ref(false)
+const services = ref([])
+const servicesLoading = ref(false)
+const pairForm = reactive({ addr: '', code: '' })
+const pairLoading = ref(false)
+const connectAddr = ref('')
+const connectLoading = ref(false)
+const unplugging = ref('')
+
+const createVisible = ref(false)
+const creating = ref(false)
+const options = reactive({ devices: [], images: [], presets: [], avdmanagerPath: '', sdkRoot: '', error: '' })
+const form = reactive({ name: '', device: '', image: '', force: false })
+
+async function load() {
+  loading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/list' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '读取模拟器失败')
+      return
+    }
+    list.value = res.data?.list || []
+    engine.value = res.data?.engine || ''
+    toolPath.value = res.data?.toolPath || ''
+
+    const dirs = await request({ url: '/api/toolbox/dirs' })
+    if (dirs.code === 200) {
+      const d = dirs.data?.android || {}
+      const make = (key, label, placeholder) => ({
+        key,
+        label,
+        value: d[key]?.value || '',
+        effective: d[key]?.effective || '',
+        default: d[key]?.default || '',
+        placeholder,
+      })
+      dirItems.value = [
+        make('sdkRoot', 'Android SDK 根目录', '例如 H:\\android\\sdk'),
+        make('emulator', 'emulator 路径', '留空 = emulator 命令 / SDK 推断'),
+        make('avdmanager', 'avdmanager 路径', '留空 = SDK 的 cmdline-tools'),
+        make('avdHome', 'AVD 存放目录（ANDROID_AVD_HOME）', '留空 = 系统默认'),
+      ]
+    }
+  } catch (e) {
+    ElMessage.error('读取模拟器失败：' + (e.message || e))
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadDevices() {
+  devicesLoading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/devices' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '读取已连接设备失败')
+      return
+    }
+    devices.value = res.data?.list || []
+    adbPath.value = res.data?.adb || ''
+  } catch (e) {
+    ElMessage.error('读取已连接设备失败：' + (e.message || e))
+  } finally {
+    devicesLoading.value = false
+  }
+}
+
+async function loadServices() {
+  servicesLoading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/services' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '读取无线调试服务失败')
+      return
+    }
+    services.value = res.data?.list || []
+  } catch (e) {
+    ElMessage.error('读取无线调试服务失败：' + (e.message || e))
+  } finally {
+    servicesLoading.value = false
+  }
+}
+
+async function pair() {
+  if (!pairForm.addr.trim() || !pairForm.code.trim()) {
+    ElMessage.warning('配对地址和配对码都要填')
+    return
+  }
+  pairLoading.value = true
+  try {
+    const res = await request({
+      url: '/api/toolbox/android/wireless/pair',
+      method: 'post',
+      data: { addr: pairForm.addr.trim(), code: pairForm.code.trim() },
+    })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '配对失败')
+      return
+    }
+    ElMessage.success(res.data?.output || '配对成功')
+    pairForm.code = ''
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error('配对失败：' + (e.message || e))
+  } finally {
+    pairLoading.value = false
+  }
+}
+
+async function connect() {
+  const addr = connectAddr.value.trim()
+  if (!addr) {
+    ElMessage.warning('先填地址，例如 192.168.1.7:5555')
+    return
+  }
+  connectLoading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/connect', method: 'post', data: { addr } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '连接失败')
+      return
+    }
+    ElMessage.success(res.data?.output || '已连接')
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error('连接失败：' + (e.message || e))
+  } finally {
+    connectLoading.value = false
+  }
+}
+
+async function disconnect(row) {
+  unplugging.value = row.serial
+  try {
+    const res = await request({
+      url: '/api/toolbox/android/wireless/disconnect',
+      method: 'post',
+      data: { addr: row.wireless ? row.serial : '' },
+    })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '断开失败')
+      return
+    }
+    ElMessage.success(res.data?.output || '已断开')
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error('断开失败：' + (e.message || e))
+  } finally {
+    unplugging.value = ''
+  }
+}
+
+function useService(svc) {
+  if ((svc.service || '').includes('pairing')) {
+    pairForm.addr = svc.address
+    return
+  }
+  connectAddr.value = svc.address
+}
+
+async function launch(row) {
+  launching.value = row.id
+  try {
+    const res = await request({ url: '/api/toolbox/android/launch', method: 'post', data: { id: row.id } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '启动失败')
+      return
+    }
+    ElMessage.success('已发起启动（' + (res.data?.engine || '') + '）')
+  } catch (e) {
+    ElMessage.error('启动失败：' + (e.message || e))
+  } finally {
+    launching.value = ''
+  }
+}
+
+async function openCreate() {
+  createVisible.value = true
+  options.error = ''
+  try {
+    const res = await request({ url: '/api/toolbox/android/options' })
+    if (res.code !== 200) {
+      options.error = res.msg || '读取创建选项失败'
+      return
+    }
+    Object.assign(options, res.data || {})
+    if (options.presets?.length) {
+      applyPreset(options.presets[0])
+    } else if (options.devices?.length && options.images?.length) {
+      form.device = options.devices[0]
+      form.image = options.images[0]
+    }
+  } catch (e) {
+    options.error = e.message || String(e)
+  }
+}
+
+function applyPreset(preset) {
+  form.name = preset.name
+  form.device = preset.device
+  form.image = preset.image
+}
+
+async function create() {
+  if (!form.name.trim()) {
+    ElMessage.warning('先填 AVD 名称')
+    return
+  }
+  creating.value = true
+  try {
+    const res = await request({
+      url: '/api/toolbox/android/create',
+      method: 'post',
+      data: { name: form.name.trim(), device: form.device, image: form.image, force: form.force },
+    })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '创建失败')
+      return
+    }
+    ElMessage.success('已创建 ' + form.name)
+    createVisible.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error('创建失败：' + (e.message || e))
+  } finally {
+    creating.value = false
+  }
+}
+
+async function remove(row) {
+  try {
+    await ElMessageBox.confirm(`删除模拟器 ${row.id}？`, '删除', { type: 'warning' })
+  } catch (e) {
+    return
+  }
+  try {
+    const res = await request({ url: '/api/toolbox/android/delete', method: 'post', data: { name: row.id } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '删除失败')
+      return
+    }
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e))
+  }
+}
+
+onMounted(() => {
+  load()
+  loadDevices()
+  loadServices()
+})
+</script>
+
+<template>
+  <div class="devenv-page">
+    <el-card shadow="never">
+      <template #header>
+        <div class="head">
+          <span>安卓模拟器</span>
+          <span class="actions">
+            <el-button size="small" @click="openCreate">创建模拟器</el-button>
+            <el-button size="small" :loading="loading" @click="load">刷新</el-button>
+          </span>
+        </div>
+      </template>
+
+      <DirSettings v-if="dirItems.length" :items="dirItems" style="margin-bottom: 14px" @saved="load" />
+
+      <div class="tip">
+        引擎：{{ engine || '—' }} · 工具：{{ toolPath || '—' }}
+        <span v-if="engine === 'flutter'">（没有 Android SDK 的 emulator，退回 flutter emulators）</span>
+      </div>
+
+      <el-table :data="list" v-loading="loading" style="width: 100%; margin-top: 10px"
+                empty-text="没有找到模拟器">
+        <el-table-column prop="id" label="ID" min-width="200"></el-table-column>
+        <el-table-column prop="name" label="名称" min-width="180"></el-table-column>
+        <el-table-column prop="manufacturer" label="厂商" width="150"></el-table-column>
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" :loading="launching === row.id" @click="launch(row)">启动</el-button>
+            <el-button link type="danger" @click="remove(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header>
+        <div class="head">
+          <span>已连接设备</span>
+          <el-button size="small" :loading="devicesLoading" @click="loadDevices">刷新</el-button>
+        </div>
+      </template>
+      <div class="tip">adb：{{ adbPath || '没找到（配置 ADB_PATH 或 SDK platform-tools）' }}</div>
+      <el-table :data="devices" v-loading="devicesLoading" style="width: 100%; margin-top: 10px"
+                empty-text="没有已连接设备（先用上面的「启动」开一台，或下面无线连接一台）">
+        <el-table-column prop="serial" label="设备" min-width="200"></el-table-column>
+        <el-table-column prop="state" label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.state === 'device' ? 'success' : 'warning'">{{ row.state }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="model" label="型号" min-width="180"></el-table-column>
+        <el-table-column label="连接方式" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.wireless ? 'primary' : 'info'">{{ row.wireless ? '无线' : '本地' }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="100" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="danger" :loading="unplugging === row.serial" @click="disconnect(row)">断开</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header>
+        <div class="head">
+          <span>无线调试</span>
+          <el-button size="small" :loading="servicesLoading" @click="loadServices">发现设备</el-button>
+        </div>
+      </template>
+      <div class="tip">
+        手机打开「开发者选项 → 无线调试」，先「使用配对码配对设备」，把手机显示的
+        <b>IP:配对端口</b> 和 <b>6 位配对码</b> 填到下面；配对成功后再用「连接地址」连（一般是 IP:5555，以手机显示为准）。
+      </div>
+      <el-form label-width="96px" style="max-width: 760px; margin-top: 10px">
+        <el-form-item label="配对地址">
+          <el-input v-model="pairForm.addr" placeholder="例如 192.168.1.7:37051"></el-input>
+        </el-form-item>
+        <el-form-item label="配对码">
+          <el-input v-model="pairForm.code" maxlength="6" placeholder="手机上的 6 位数字"></el-input>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="pairLoading" @click="pair">配对</el-button>
+        </el-form-item>
+        <el-form-item label="连接地址">
+          <el-input v-model="connectAddr" placeholder="例如 192.168.1.7:5555"></el-input>
+        </el-form-item>
+        <el-form-item>
+          <el-button type="success" :loading="connectLoading" @click="connect">连接</el-button>
+        </el-form-item>
+      </el-form>
+
+      <div class="tip" style="margin-top: 8px">局域网里发现的服务（adb mdns services）：</div>
+      <el-table :data="services" v-loading="servicesLoading" style="width: 100%; margin-top: 8px"
+                empty-text="没发现（手机需 Android 11+ 并打开无线调试）">
+        <el-table-column prop="name" label="名称" min-width="180"></el-table-column>
+        <el-table-column prop="service" label="服务类型" min-width="200"></el-table-column>
+        <el-table-column prop="address" label="地址" min-width="180"></el-table-column>
+        <el-table-column label="操作" width="110" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="useService(row)">
+              {{ (row.service || '').includes('pairing') ? '填入配对' : '填入连接' }}
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-dialog v-model="createVisible" title="创建模拟器" width="640px">
+      <el-form label-width="90px">
+        <el-form-item label="预设">
+          <el-select v-model="form.name" placeholder="选一个预设" filterable allow-create style="width: 100%"
+                     @change="(name) => { const p = options.presets.find(x => x.name === name); if (p) applyPreset(p) }">
+            <el-option v-for="p in options.presets" :key="p.id" :label="p.label" :value="p.name"></el-option>
+          </el-select>
+          <div class="tip">也可以直接输入自定义名称，再在下面选设备 / 镜像。</div>
+        </el-form-item>
+        <el-form-item label="名称">
+          <el-input v-model="form.name" placeholder="AVD 名称（字母数字._-）"></el-input>
+        </el-form-item>
+        <el-form-item label="设备">
+          <el-select v-model="form.device" filterable style="width: 100%">
+            <el-option v-for="d in options.devices" :key="d" :label="d" :value="d"></el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="系统镜像">
+          <el-select v-model="form.image" filterable style="width: 100%">
+            <el-option v-for="img in options.images" :key="img" :label="img" :value="img"></el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="同名覆盖">
+          <el-switch v-model="form.force"></el-switch>
+        </el-form-item>
+        <el-form-item label="路径">
+          <span class="tip">SDK：{{ options.sdkRoot || '—' }}<br />avdmanager：{{ options.avdmanagerPath || '—' }}</span>
+        </el-form-item>
+      </el-form>
+      <div v-if="options.error" class="tip error">{{ options.error }}</div>
+      <template #footer>
+        <el-button @click="createVisible = false">取消</el-button>
+        <el-button type="primary" :loading="creating" @click="create">创建</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.devenv-page .head { display: flex; align-items: center; justify-content: space-between; }
+.devenv-page .actions { display: flex; gap: 8px; }
+.devenv-page .tip { color: #909399; font-size: 12px; margin-top: 6px; }
+.devenv-page .tip.error { color: #f56c6c; }
+</style>

@@ -57,7 +57,7 @@ func (m *Manager) client() *http.Client {
 	if m.Client != nil {
 		return m.Client
 	}
-	return &http.Client{Timeout: 120 * time.Second}
+	return &http.Client{Timeout: 30 * time.Minute}
 }
 
 // List 列出所有能找到的 JDK：托管目录、JAVA_HOME、PATH 上的 java（去重、按版本排序）。

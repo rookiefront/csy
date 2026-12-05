@@ -1,4 +1,5 @@
 <script setup>
+import { onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
@@ -9,6 +10,20 @@ const tabs = [
   { path: '/android', label: '安卓模拟器' },
   { path: '/proxy', label: '代理管理' },
 ]
+
+// 把当前标签同步给父页面（面板用 iframe 嵌它）：父页面把 path 记进自己的 URL，
+// 刷新面板时再按它恢复，切换标签就不会被打回环境变量页。
+function notifyParent(path) {
+  try {
+    window.parent?.postMessage({ type: 'csy-toolbox-route', path }, '*')
+  } catch (e) {
+    // 不是 iframe 或跨域时忽略
+  }
+}
+
+watch(() => route.path, path => notifyParent(path), { immediate: true })
+
+onMounted(() => notifyParent(route.path))
 </script>
 
 <template>

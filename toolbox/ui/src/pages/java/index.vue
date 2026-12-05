@@ -10,6 +10,47 @@ const root = ref('')
 const current = ref('')
 const list = ref([])
 const url = ref('')
+const catalog = ref([])
+const brand = ref('temurin')
+const version = ref('21')
+const useCustom = ref(false)
+
+const brands = computed(() => {
+  const seen = []
+  for (const item of catalog.value) {
+    if (!seen.find(b => b.value === item.brand)) {
+      seen.push({ value: item.brand, label: item.brand === 'microsoft' ? 'Microsoft OpenJDK' : 'Temurin（Adoptium）' })
+    }
+  }
+  return seen.length ? seen : [{ value: 'temurin', label: 'Temurin（Adoptium）' }]
+})
+const versions = computed(() =>
+  catalog.value.filter(item => item.brand === brand.value).map(item => item.version),
+)
+const selectedURL = computed(() => {
+  const hit = catalog.value.find(item => item.brand === brand.value && item.version === version.value)
+  return hit ? hit.url : ''
+})
+const installURL = computed(() => (useCustom.value ? url.value.trim() : selectedURL.value))
+
+function onBrandChange() {
+  if (!versions.value.includes(version.value)) {
+    version.value = versions.value[0] || '21'
+  }
+}
+
+async function loadCatalog() {
+  try {
+    const res = await request({ url: '/api/toolbox/java/catalog' })
+    if (res.code !== 200) return
+    catalog.value = res.data?.list || []
+    if (!versions.value.includes(version.value)) {
+      version.value = versions.value[0] || '21'
+    }
+  } catch (e) {
+    // 读不到就只留自定义地址
+  }
+}
 const dirItems = ref([])
 // 下载 JDK 用哪个代理（不选 = 直连）
 const proxies = ref([])
@@ -96,7 +137,7 @@ async function poll() {
 async function installJDK() {
   installing.value = true
   try {
-    const res = await request({ url: '/api/toolbox/java/install', method: 'post', data: { url: url.value.trim() } })
+    const res = await request({ url: '/api/toolbox/java/install', method: 'post', data: { url: installURL.value } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '启动安装失败')
       installing.value = false
@@ -167,8 +208,7 @@ async function saveProxy(value) {
 }
 
 onMounted(async () => {
-  fillDefault()
-  await Promise.all([load(), loadProxy()])
+  await Promise.all([load(), loadProxy(), loadCatalog()])
 })
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
@@ -194,9 +234,23 @@ onBeforeUnmount(() => {
       </el-alert>
 
       <el-form label-width="96px" style="max-width: 900px">
+        <el-form-item label="品牌">
+          <el-select v-model="brand" style="width: 320px" @change="onBrandChange">
+            <el-option v-for="b in brands" :key="b.value" :label="b.label" :value="b.value"></el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item label="版本">
+          <el-select v-model="version" style="width: 320px">
+            <el-option v-for="v in versions" :key="v" :label="v + '（LTS）'" :value="v"></el-option>
+          </el-select>
+        </el-form-item>
         <el-form-item label="下载地址">
-          <el-input v-model="url" placeholder="JDK 的 zip / tar.gz 直链"></el-input>
-          <div class="tip">装到上面的托管目录；支持 Adoptium / Temurin / Zulu 的 zip 或 tar.gz。装完在列表里点「使用」。</div>
+          <el-input v-model="selectedURL" readonly></el-input>
+          <div class="tip">按品牌 + 版本自动拼地址；装到上面的托管目录，装完在列表里点「使用」。</div>
+        </el-form-item>
+        <el-form-item label="自定义">
+          <el-switch v-model="useCustom"></el-switch>
+          <el-input v-if="useCustom" v-model="url" placeholder="zip / tar.gz 直链" style="margin-left: 12px"></el-input>
         </el-form-item>
         <el-form-item label="下载代理">
           <el-select :model-value="javaProxyId" :loading="proxySaving" placeholder="直连" clearable style="width: 320px"
@@ -209,10 +263,9 @@ onBeforeUnmount(() => {
           </span>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="installing" :disabled="installing || !url.trim()" @click="installJDK">
+          <el-button type="primary" :loading="installing" :disabled="installing || !installURL.trim()" @click="installJDK">
             安装 JDK
           </el-button>
-          <el-button size="small" @click="fillDefault">填入默认地址</el-button>
         </el-form-item>
       </el-form>
 

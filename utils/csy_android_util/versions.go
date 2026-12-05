@@ -2,6 +2,7 @@ package csy_android_util
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -119,16 +120,46 @@ func (r Resolver) HasSystemImage(api int, tag, abi string) bool {
 }
 
 // InstallSystemImage 下载系统镜像（sdkmanager --install），已装会很快返回。
-// 会连续回 y，自动接受 license。
+// 会连续回 y，自动接受 license；模块选了代理时给 sdkmanager 带上 --proxy 参数
+// （sdkmanager 是 Java 程序，不认 HTTP_PROXY 环境变量）。
 func (r Resolver) InstallSystemImage(api int, tag, abi string) (string, error) {
 	sdk := r.SDKManagerPath()
 	if sdk == "" {
 		return "", fmt.Errorf("没找到 sdkmanager，请配置 SDKMANAGER_PATH 或 Android SDK 的 cmdline-tools")
 	}
 	image := SystemImage(api, tag, abi)
-	out, err := r.Runner.Run(strings.Repeat("y\n", 200), sdk, "--install", image)
+	args := []string{"--install", image}
+	args = append(args, r.proxyArgs()...)
+	out, err := r.Runner.Run(strings.Repeat("y\n", 200), sdk, args...)
 	if err != nil {
 		return out, fmt.Errorf("下载系统镜像失败（%s）：%w", image, err)
 	}
 	return out, nil
+}
+
+// proxyArgs sdkmanager 的代理参数（取 HTTPS_PROXY，没有再用 HTTP_PROXY）。
+func (r Resolver) proxyArgs() []string {
+	if r.Env == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(r.Env("HTTPS_PROXY", ""))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Env("HTTP_PROXY", ""))
+	}
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return []string{"--proxy=http", "--proxy_host=" + u.Hostname(), "--proxy_port=" + port}
 }

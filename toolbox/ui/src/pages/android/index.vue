@@ -28,6 +28,9 @@ const verAPI = ref(34)
 const verTag = ref('google_apis')
 const verABI = ref('x86_64')
 const imageJob = reactive({ running: false, done: false, error: '', image: '', api: 0 })
+const proxies = ref([])
+const androidProxyId = ref('')
+const proxySaving = ref(false)
 
 const createVisible = ref(false)
 const creating = ref(false)
@@ -179,6 +182,39 @@ function useService(svc) {
     return
   }
   connectAddr.value = svc.address
+}
+
+async function loadProxy() {
+  try {
+    const res = await request({ url: '/api/toolbox/proxy/list' })
+    if (res.code !== 200) return
+    proxies.value = res.data?.proxies || []
+    const hit = (res.data?.modules || []).find(m => m.key === 'android')
+    androidProxyId.value = hit?.proxyId || ''
+  } catch (e) {
+    // 读不到不影响创建
+  }
+}
+
+async function saveProxy(value) {
+  androidProxyId.value = value || ''
+  proxySaving.value = true
+  try {
+    const res = await request({
+      url: '/api/toolbox/proxy/module',
+      method: 'post',
+      data: { module: 'android', proxyId: androidProxyId.value },
+    })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '保存代理选择失败')
+      return
+    }
+    ElMessage.success(androidProxyId.value ? '镜像下载将走代理' : '镜像下载直连')
+  } catch (e) {
+    ElMessage.error('保存代理选择失败：' + (e.message || e))
+  } finally {
+    proxySaving.value = false
+  }
 }
 
 async function loadVersions() {
@@ -347,6 +383,7 @@ onMounted(() => {
   loadDevices()
   loadServices()
   loadVersions()
+  loadProxy()
 })
 </script>
 
@@ -364,6 +401,19 @@ onMounted(() => {
       </template>
 
       <DirSettings v-if="dirItems.length" :items="dirItems" style="margin-bottom: 14px" @saved="load" />
+
+      <el-form label-width="120px" style="max-width: 820px; margin-bottom: 6px">
+        <el-form-item label="镜像下载代理">
+          <el-select :model-value="androidProxyId" :loading="proxySaving" placeholder="直连" clearable style="width: 320px"
+                     @update:model-value="saveProxy">
+            <el-option label="直连（不使用代理）" value=""></el-option>
+            <el-option v-for="p in proxies" :key="p.id" :label="p.name" :value="p.id"></el-option>
+          </el-select>
+          <span class="tip" style="margin-left: 10px">
+            下载系统镜像（sdkmanager）走的代理，代理在「代理管理」页维护
+          </span>
+        </el-form-item>
+      </el-form>
 
       <div class="tip">
         引擎：{{ engine || '—' }} · 工具：{{ toolPath || '—' }}

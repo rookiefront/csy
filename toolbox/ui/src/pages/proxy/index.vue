@@ -10,6 +10,65 @@ const dialog = ref(false)
 const saving = ref(false)
 const form = reactive({ id: '', name: '', httpProxy: '', httpsProxy: '', noProxy: '' })
 
+// 系统全局代理（写 Windows 系统代理 + 系统环境变量）
+const globalStatus = reactive({ enabled: false, server: '', override: '', httpProxy: '', httpsProxy: '', noProxy: '' })
+const globalProxyId = ref('')
+const globalLoading = ref(false)
+
+async function loadGlobal() {
+  try {
+    const res = await request({ url: '/api/toolbox/proxy/global' })
+    if (res.code !== 200) return
+    Object.assign(globalStatus, res.data?.status || {})
+    globalProxyId.value = res.data?.proxyId || ''
+  } catch (e) {
+    // 读不到不影响手动操作
+  }
+}
+
+async function applyGlobal(row) {
+  try {
+    await ElMessageBox.confirm(
+      `把「${row.name}」设为系统全局代理？会写入所有已登录用户的 Internet 设置和系统环境变量，新开的浏览器/程序生效。`,
+      '设为全局代理',
+      { type: 'warning', confirmButtonText: '设为全局', cancelButtonText: '取消' },
+    )
+  } catch (e) {
+    return
+  }
+  globalLoading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/proxy/global', method: 'post', data: { id: row.id } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '设置失败')
+      return
+    }
+    ElMessage.success(res.data?.message || '已设为全局代理')
+    await loadGlobal()
+  } catch (e) {
+    ElMessage.error('设置失败：' + (e.message || e))
+  } finally {
+    globalLoading.value = false
+  }
+}
+
+async function disableGlobal() {
+  globalLoading.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/proxy/global/disable', method: 'post', data: {} })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '关闭失败')
+      return
+    }
+    ElMessage.success(res.data?.message || '已关闭全局代理')
+    await loadGlobal()
+  } catch (e) {
+    ElMessage.error('关闭失败：' + (e.message || e))
+  } finally {
+    globalLoading.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
@@ -20,6 +79,7 @@ async function load() {
     }
     proxies.value = res.data?.proxies || []
     modules.value = res.data?.modules || []
+    await loadGlobal()
   } catch (e) {
     ElMessage.error('读取代理失败：' + (e.message || e))
   } finally {
@@ -103,6 +163,29 @@ onMounted(load)
 
 <template>
   <div class="devenv-page">
+    <el-card shadow="never" style="margin-bottom: 14px">
+      <template #header>
+        <div class="head">
+          <span>系统全局代理</span>
+          <el-button size="small" type="danger" plain :loading="globalLoading" :disabled="!globalStatus.enabled"
+                     @click="disableGlobal">关闭全局代理</el-button>
+        </div>
+      </template>
+      <div class="tip">
+        当前：
+        <b :style="{ color: globalStatus.enabled ? '#67c23a' : '#909399' }">
+          {{ globalStatus.enabled ? '已开启' : '未开启' }}
+        </b>
+        <span v-if="globalStatus.enabled" style="margin-left: 10px">
+          {{ globalStatus.server || (globalStatus.httpProxy + ' / ' + globalStatus.httpsProxy) }}
+          <span v-if="globalStatus.override">· 例外：{{ globalStatus.override }}</span>
+        </span>
+        <span style="margin-left: 10px; color: #c0c4cc">
+          写入 Windows 系统代理（每个已登录用户）+ 系统环境变量；新开程序生效。
+        </span>
+      </div>
+    </el-card>
+
     <el-card shadow="never" v-loading="loading">
       <template #header>
         <div class="head">
@@ -123,8 +206,9 @@ onMounted(load)
         <el-table-column prop="httpProxy" label="HTTP_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
         <el-table-column prop="httpsProxy" label="HTTPS_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
         <el-table-column prop="noProxy" label="NO_PROXY" min-width="180" show-overflow-tooltip></el-table-column>
-        <el-table-column label="操作" width="130" fixed="right">
+        <el-table-column label="操作" width="210" fixed="right">
           <template #default="{ row }">
+            <el-button link type="success" :loading="globalLoading" @click="applyGlobal(row)">设为全局</el-button>
             <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
             <el-button link type="danger" @click="remove(row)">删除</el-button>
           </template>

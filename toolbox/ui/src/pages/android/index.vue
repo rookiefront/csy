@@ -22,6 +22,12 @@ const pairLoading = ref(false)
 const connectAddr = ref('')
 const connectLoading = ref(false)
 const unplugging = ref('')
+const stopping = ref('')
+const versions = ref([])
+const verAPI = ref(34)
+const verTag = ref('google_apis')
+const verABI = ref('x86_64')
+const imageJob = reactive({ running: false, done: false, error: '', image: '', api: 0 })
 
 const createVisible = ref(false)
 const creating = ref(false)
@@ -175,6 +181,76 @@ function useService(svc) {
   connectAddr.value = svc.address
 }
 
+async function loadVersions() {
+  try {
+    const res = await request({ url: '/api/toolbox/android/versions' })
+    if (res.code !== 200) return
+    versions.value = res.data?.list || []
+    verABI.value = res.data?.abi || 'x86_64'
+    Object.assign(imageJob, res.data?.job || {})
+    if (!versions.value.find(v => v.api === verAPI.value)) {
+      verAPI.value = versions.value[0]?.api || 34
+    }
+  } catch (e) {
+    // 读不到版本列表时仍可用已安装镜像创建
+  }
+}
+
+function imageFor(api) {
+  return `system-images;android-${api};${verTag.value};${verABI.value}`
+}
+
+function versionInstalled(api) {
+  return (options.images || []).includes(imageFor(api))
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function ensureImage(api) {
+  if (versionInstalled(api)) return
+  const res = await request({
+    url: '/api/toolbox/android/install-image',
+    method: 'post',
+    data: { api, tag: verTag.value, abi: verABI.value },
+  })
+  if (res.code !== 200) {
+    throw new Error(res.msg || '启动镜像下载失败')
+  }
+  ElMessage.info('开始下载系统镜像，装完会自动创建…')
+  const deadline = Date.now() + 20 * 60 * 1000
+  while (Date.now() < deadline) {
+    await sleep(2000)
+    const st = await request({ url: '/api/toolbox/android/install-status' })
+    if (st.code === 200 && st.data) {
+      Object.assign(imageJob, st.data)
+      if (!imageJob.running) {
+        if (imageJob.error) throw new Error(imageJob.error)
+        return
+      }
+    }
+  }
+  throw new Error('镜像下载超时（20 分钟），看 sdkmanager 日志')
+}
+
+async function stopDevice(row) {
+  stopping.value = row.serial
+  try {
+    const res = await request({ url: '/api/toolbox/android/stop', method: 'post', data: { serial: row.serial } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '停止失败')
+      return
+    }
+    ElMessage.success('已停止 ' + row.serial)
+    await loadDevices()
+  } catch (e) {
+    ElMessage.error('停止失败：' + (e.message || e))
+  } finally {
+    stopping.value = ''
+  }
+}
+
 async function launch(row) {
   launching.value = row.id
   try {
@@ -195,27 +271,24 @@ async function openCreate() {
   createVisible.value = true
   options.error = ''
   try {
+    await loadVersions()
     const res = await request({ url: '/api/toolbox/android/options' })
     if (res.code !== 200) {
       options.error = res.msg || '读取创建选项失败'
       return
     }
     Object.assign(options, res.data || {})
-    if (options.presets?.length) {
-      applyPreset(options.presets[0])
-    } else if (options.devices?.length && options.images?.length) {
+    if (options.devices?.length) {
       form.device = options.devices[0]
-      form.image = options.images[0]
+    }
+    if (options.presets?.length) {
+      form.name = options.presets[0].name
+    } else {
+      form.name = ''
     }
   } catch (e) {
     options.error = e.message || String(e)
   }
-}
-
-function applyPreset(preset) {
-  form.name = preset.name
-  form.device = preset.device
-  form.image = preset.image
 }
 
 async function create() {
@@ -223,12 +296,18 @@ async function create() {
     ElMessage.warning('先填 AVD 名称')
     return
   }
+  if (!form.device) {
+    ElMessage.warning('先选设备')
+    return
+  }
   creating.value = true
   try {
+    const image = imageFor(verAPI.value)
+    await ensureImage(verAPI.value)
     const res = await request({
       url: '/api/toolbox/android/create',
       method: 'post',
-      data: { name: form.name.trim(), device: form.device, image: form.image, force: form.force },
+      data: { name: form.name.trim(), device: form.device, image, force: form.force },
     })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '创建失败')
@@ -267,6 +346,7 @@ onMounted(() => {
   load()
   loadDevices()
   loadServices()
+  loadVersions()
 })
 </script>
 
@@ -329,6 +409,8 @@ onMounted(() => {
         <el-table-column label="操作" width="100" fixed="right">
           <template #default="{ row }">
             <el-button link type="danger" :loading="unplugging === row.serial" @click="disconnect(row)">断开</el-button>
+            <el-button v-if="row.serial.startsWith('emulator-')" link type="warning"
+                       :loading="stopping === row.serial" @click="stopDevice(row)">停止</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -396,10 +478,28 @@ onMounted(() => {
             <el-option v-for="d in options.devices" :key="d" :label="d" :value="d"></el-option>
           </el-select>
         </el-form-item>
-        <el-form-item label="系统镜像">
-          <el-select v-model="form.image" filterable style="width: 100%">
-            <el-option v-for="img in options.images" :key="img" :label="img" :value="img"></el-option>
+        <el-form-item label="Android 版本">
+          <el-select v-model="verAPI" filterable style="width: 320px">
+            <el-option v-for="v in versions" :key="v.api"
+                       :label="`${v.name}（API ${v.api}）${v.installed ? ' · 已安装' : ' · 需下载'}`"
+                       :value="v.api"></el-option>
           </el-select>
+          <span class="tip" style="margin-left: 10px">找不到对应镜像会自动下载（sdkmanager）</span>
+        </el-form-item>
+        <el-form-item label="镜像类型">
+          <el-select v-model="verTag" style="width: 240px">
+            <el-option label="Google APIs" value="google_apis"></el-option>
+            <el-option label="Google Play" value="google_apis_playstore"></el-option>
+            <el-option label="默认（AOSP）" value="default"></el-option>
+          </el-select>
+          <span class="tip" style="margin-left: 10px">架构：{{ verABI }}</span>
+        </el-form-item>
+        <el-form-item v-if="imageJob.running" label="下载镜像">
+          <el-progress :percentage="100" :indeterminate="true" style="width: 320px"></el-progress>
+          <span class="tip" style="margin-left: 10px">{{ imageJob.image }} 下载中…（sdkmanager，可能要几分钟）</span>
+        </el-form-item>
+        <el-form-item v-else-if="imageJob.error" label="镜像错误">
+          <span class="tip error">{{ imageJob.error }}</span>
         </el-form-item>
         <el-form-item label="同名覆盖">
           <el-switch v-model="form.force"></el-switch>

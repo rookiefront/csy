@@ -167,6 +167,23 @@ func (r Resolver) ConnectWireless(addr string) (string, error) {
 	return out, nil
 }
 
+// StopEmulator 停止一台正在运行的模拟器（adb -s <serial> emu kill）。
+func (r Resolver) StopEmulator(serial string) (string, error) {
+	serial = strings.TrimSpace(serial)
+	if serial == "" {
+		return "", fmt.Errorf("设备序列号必填")
+	}
+	adb := r.ADBPath()
+	if adb == "" {
+		return "", fmt.Errorf("没找到 adb，请配置 ADB_PATH 或 Android SDK 的 platform-tools")
+	}
+	out, err := r.Runner.Run("", adb, "-s", serial, "emu", "kill")
+	if err != nil {
+		return out, fmt.Errorf("停止模拟器失败：%w", err)
+	}
+	return out, nil
+}
+
 // DisconnectWireless 断开无线设备；addr 为空时断开全部。
 func (r Resolver) DisconnectWireless(addr string) (string, error) {
 	adb := r.ADBPath()

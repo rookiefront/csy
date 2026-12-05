@@ -402,19 +402,6 @@ onMounted(() => {
 
       <DirSettings v-if="dirItems.length" :items="dirItems" style="margin-bottom: 14px" @saved="load" />
 
-      <el-form label-width="120px" style="max-width: 820px; margin-bottom: 6px">
-        <el-form-item label="镜像下载代理">
-          <el-select :model-value="androidProxyId" :loading="proxySaving" placeholder="直连" clearable style="width: 320px"
-                     @update:model-value="saveProxy">
-            <el-option label="直连（不使用代理）" value=""></el-option>
-            <el-option v-for="p in proxies" :key="p.id" :label="p.name" :value="p.id"></el-option>
-          </el-select>
-          <span class="tip" style="margin-left: 10px">
-            下载系统镜像（sdkmanager）走的代理，代理在「代理管理」页维护
-          </span>
-        </el-form-item>
-      </el-form>
-
       <div class="tip">
         引擎：{{ engine || '—' }} · 工具：{{ toolPath || '—' }}
         <span v-if="engine === 'flutter'">（没有 Android SDK 的 emulator，退回 flutter emulators）</span>
@@ -543,6 +530,14 @@ onMounted(() => {
             <el-option label="默认（AOSP）" value="default"></el-option>
           </el-select>
           <span class="tip" style="margin-left: 10px">架构：{{ verABI }}</span>
+        </el-form-item>
+        <el-form-item label="下载代理">
+          <el-select :model-value="androidProxyId" :loading="proxySaving" placeholder="直连" clearable style="width: 320px"
+                     @update:model-value="saveProxy">
+            <el-option label="直连（不使用代理）" value=""></el-option>
+            <el-option v-for="p in proxies" :key="p.id" :label="p.name" :value="p.id"></el-option>
+          </el-select>
+          <span class="tip" style="margin-left: 10px">下载系统镜像时用；代理在「代理管理」页维护</span>
         </el-form-item>
         <el-form-item v-if="imageJob.running" label="下载镜像">
           <el-progress :percentage="100" :indeterminate="true" style="width: 320px"></el-progress>

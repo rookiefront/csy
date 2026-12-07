@@ -300,58 +300,123 @@ type Preset struct {
 	Description string `json:"description"`
 }
 
-// BuildPresets 挑几个常见 Pixel 设备和最多两个高版本镜像，拼出最多 6 个预设。
+// BuildPresets 给每个 Android 版本生成一个创建预设（新版本在前）。
+// 设备按版本挑常见的 Pixel / Nexus；已经装了的镜像直接复用，没装的按
+// google_apis 拼镜像名，创建时由页面自动下载。
 func BuildPresets(devices, images []string) []Preset {
-	if len(devices) == 0 || len(images) == 0 {
+	if len(devices) == 0 {
 		return nil
 	}
-	preferred := []string{"pixel_9", "pixel_8", "pixel_7", "pixel_6", "pixel_5", "Nexus 5X", "pixel"}
-	chosen := make([]string, 0, 3)
-	for _, want := range preferred {
-		for _, device := range devices {
-			if device == want {
-				chosen = append(chosen, device)
-				break
-			}
+	abi := pickABI(images)
+	versions := Versions()
+	presets := make([]Preset, 0, len(versions))
+	for i := len(versions) - 1; i >= 0; i-- {
+		v := versions[i]
+		device := pickDevice(devices, preferredDevices(v.API))
+		image := pickInstalledImage(images, v.API, abi)
+		installed := image != ""
+		if !installed {
+			image = SystemImage(v.API, "google_apis", abi)
 		}
-		if len(chosen) >= 3 {
-			break
+		name := SanitizeAVDName(PrettyDevice(device) + "_API_" + fmt.Sprint(v.API))
+		desc := "设备：" + device + " · 镜像：" + image
+		if !installed {
+			desc += "（创建时自动下载）"
 		}
-	}
-	if len(chosen) == 0 {
-		chosen = []string{devices[0]}
-	}
-
-	// 优先 Play Store 镜像，API 版本高的排前面
-	sorted := append([]string(nil), images...)
-	sort.Sort(sort.Reverse(sort.StringSlice(sorted)))
-	if len(sorted) > 2 {
-		sorted = sorted[:2]
-	}
-
-	presets := make([]Preset, 0, len(chosen)*len(sorted))
-	seen := make(map[string]bool)
-	for _, device := range chosen {
-		for _, image := range sorted {
-			name := SanitizeAVDName(PrettyDevice(device) + "_API_" + ImageAPINumber(image))
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			presets = append(presets, Preset{
-				ID:          name,
-				Label:       PrettyDevice(device) + " · Android " + ImageAPINumber(image) + "（" + ImageTagLabel(image) + "）",
-				Name:        name,
-				Device:      device,
-				Image:       image,
-				Description: "设备：" + device + " · 镜像：" + image,
-			})
-			if len(presets) >= 6 {
-				return presets
-			}
-		}
+		presets = append(presets, Preset{
+			ID:          name,
+			Label:       PrettyDevice(device) + " · " + v.Name + "（" + ImageTagLabel(image) + "）",
+			Name:        name,
+			Device:      device,
+			Image:       image,
+			Description: desc,
+		})
 	}
 	return presets
+}
+
+// preferredDevices 每个 Android 版本比较搭的设备定义，按优先级排。
+func preferredDevices(api int) []string {
+	switch {
+	case api >= 33:
+		return []string{"pixel_9", "pixel_8", "pixel_7", "pixel_6", "pixel_5", "pixel", "Nexus 5X"}
+	case api >= 30:
+		return []string{"pixel_7", "pixel_6", "pixel_5", "pixel_4", "pixel", "Nexus 5X"}
+	case api >= 26:
+		return []string{"pixel_4", "pixel_3", "pixel_2", "pixel", "Nexus 5X"}
+	default:
+		return []string{"Nexus 5X", "Nexus 5", "pixel", "pixel_2"}
+	}
+}
+
+func pickDevice(devices, preferred []string) string {
+	for _, want := range preferred {
+		if Contains(devices, want) {
+			return want
+		}
+	}
+	for _, device := range devices {
+		if strings.HasPrefix(strings.ToLower(device), "pixel") {
+			return device
+		}
+	}
+	return devices[0]
+}
+
+// pickABI 优先用本机默认架构；没有的话取已装镜像里第一个架构。
+func pickABI(images []string) string {
+	def := DefaultABI()
+	fallback := ""
+	for _, image := range images {
+		parts := strings.Split(image, ";")
+		if len(parts) < 4 {
+			continue
+		}
+		if parts[3] == def {
+			return def
+		}
+		if fallback == "" {
+			fallback = parts[3]
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return def
+}
+
+// pickInstalledImage 这个版本已经装了的镜像里挑一个（同架构 / Play Store 优先）。
+func pickInstalledImage(images []string, api int, abi string) string {
+	prefix := fmt.Sprintf("system-images;android-%d;", api)
+	score := func(image string) int {
+		parts := strings.Split(image, ";")
+		s := 0
+		if len(parts) >= 4 && parts[3] == abi {
+			s += 10
+		}
+		if len(parts) >= 3 {
+			switch parts[2] {
+			case "google_apis_playstore":
+				s += 3
+			case "google_apis":
+				s += 2
+			case "default":
+				s++
+			}
+		}
+		return s
+	}
+	best := ""
+	bestScore := -1
+	for _, image := range images {
+		if !strings.HasPrefix(image, prefix) {
+			continue
+		}
+		if s := score(image); s > bestScore {
+			best, bestScore = image, s
+		}
+	}
+	return best
 }
 
 // PrettyDevice 把 pixel_7 变成 "Pixel 7"。

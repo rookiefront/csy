@@ -161,5 +161,15 @@ func (r Resolver) proxyArgs() []string {
 			port = "80"
 		}
 	}
-	return []string{"--proxy=http", "--proxy_host=" + u.Hostname(), "--proxy_port=" + port}
+	args := []string{"--proxy=http", "--proxy_host=" + u.Hostname(), "--proxy_port=" + port}
+	// 代理需要账号密码时 sdkmanager 也得显式给（它不读 HTTP_PROXY）。
+	if u.User != nil {
+		if user := u.User.Username(); user != "" {
+			args = append(args, "--proxy_user="+user)
+			if pass, ok := u.User.Password(); ok {
+				args = append(args, "--proxy_pass="+pass)
+			}
+		}
+	}
+	return args
 }

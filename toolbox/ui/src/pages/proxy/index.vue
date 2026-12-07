@@ -8,7 +8,7 @@ const proxies = ref([])
 const modules = ref([])
 const dialog = ref(false)
 const saving = ref(false)
-const form = reactive({ id: '', name: '', httpProxy: '', httpsProxy: '', noProxy: '' })
+const form = reactive({ id: '', name: '', httpProxy: '', httpsProxy: '', noProxy: '', username: '', password: '' })
 
 // 系统全局代理（写 Windows 系统代理 + 系统环境变量）
 const globalStatus = reactive({ enabled: false, server: '', override: '', httpProxy: '', httpsProxy: '', noProxy: '' })
@@ -93,6 +93,8 @@ function openDialog(row) {
   form.httpProxy = row?.httpProxy || ''
   form.httpsProxy = row?.httpsProxy || ''
   form.noProxy = row?.noProxy || ''
+  form.username = row?.username || ''
+  form.password = row?.password || ''
   dialog.value = true
 }
 
@@ -158,6 +160,14 @@ function fillDefault() {
   form.noProxy = 'localhost,127.0.0.1'
 }
 
+function hasURLAuth(raw) {
+  try {
+    return !!new URL(raw).username
+  } catch (e) {
+    return false
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -206,6 +216,13 @@ onMounted(load)
         <el-table-column prop="httpProxy" label="HTTP_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
         <el-table-column prop="httpsProxy" label="HTTPS_PROXY" min-width="210" show-overflow-tooltip></el-table-column>
         <el-table-column prop="noProxy" label="NO_PROXY" min-width="180" show-overflow-tooltip></el-table-column>
+        <el-table-column label="认证" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.username" size="small" type="success">{{ row.username }}</el-tag>
+            <el-tag v-else-if="hasURLAuth(row.httpProxy) || hasURLAuth(row.httpsProxy)" size="small" type="warning">地址内</el-tag>
+            <span v-else style="color: #c0c4cc">无</span>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="210" fixed="right">
           <template #default="{ row }">
             <el-button link type="success" :loading="globalLoading" @click="applyGlobal(row)">设为全局</el-button>
@@ -247,8 +264,18 @@ onMounted(load)
         <el-form-item label="NO_PROXY">
           <el-input v-model="form.noProxy" placeholder="localhost,127.0.0.1,192.168.0.0/16"></el-input>
         </el-form-item>
+        <el-form-item label="账号">
+          <el-input v-model="form.username" placeholder="代理认证用户名，没有就留空"></el-input>
+        </el-form-item>
+        <el-form-item label="密码">
+          <el-input v-model="form.password" type="password" show-password placeholder="代理认证密码，没有就留空"></el-input>
+        </el-form-item>
         <el-form-item>
           <el-button size="small" @click="fillDefault">填入本机 7890</el-button>
+          <span class="tip" style="margin-left: 10px">
+            账号密码会拼进 HTTP_PROXY / HTTPS_PROXY；地址里已经带 user:pass 的以地址为准。
+            Windows 系统全局代理不支持认证，只对命令行生效。
+          </span>
         </el-form-item>
       </el-form>
       <template #footer>

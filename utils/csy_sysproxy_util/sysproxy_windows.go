@@ -3,6 +3,7 @@
 package csy_sysproxy_util
 
 import (
+	"net/url"
 	"strings"
 	"unsafe"
 
@@ -16,13 +17,16 @@ const (
 )
 
 func applyPlatform(cfg Config) error {
-	// 1) 系统环境变量：新开的进程都会带上
-	setMachineEnv("HTTP_PROXY", cfg.HTTPProxy)
-	setMachineEnv("HTTPS_PROXY", cfg.HTTPSProxy)
+	httpProxy := cfg.proxyURL(cfg.HTTPProxy)
+	httpsProxy := cfg.proxyURL(cfg.HTTPSProxy)
+
+	// 1) 系统环境变量：新开的进程都会带上（认证走 URL 里的 user:pass）
+	setMachineEnv("HTTP_PROXY", httpProxy)
+	setMachineEnv("HTTPS_PROXY", httpsProxy)
 	setMachineEnv("NO_PROXY", cfg.NoProxy)
 
 	// 2) 每个已登录用户的 Internet 选项（系统代理）
-	server := buildProxyServer(cfg)
+	server := buildProxyServer(httpProxy, httpsProxy)
 	for _, sid := range userSIDs() {
 		key, err := registry.OpenKey(registry.USERS, sid+`\`+inetSettings, registry.SET_VALUE)
 		if err != nil {
@@ -67,9 +71,11 @@ func currentPlatform() (Status, error) {
 		key.Close()
 		if enable == 1 && server != "" {
 			status.Enabled = true
-			status.Server = server
+			status.Server = stripUserinfo(server)
 			status.Override = override
 			status.HTTPProxy, status.HTTPSProxy = parseProxyServer(server)
+			status.HTTPProxy = stripUserinfo(status.HTTPProxy)
+			status.HTTPSProxy = stripUserinfo(status.HTTPSProxy)
 			status.NoProxy = override
 			break
 		}
@@ -77,13 +83,14 @@ func currentPlatform() (Status, error) {
 	// 系统环境变量兜底
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, machineEnvKey, registry.QUERY_VALUE); err == nil {
 		if v, _, e := k.GetStringValue("HTTP_PROXY"); e == nil && v != "" {
-			status.HTTPProxy = v
+			// 状态接口不回显密码
+			status.HTTPProxy = stripUserinfo(v)
 			if status.Server == "" {
 				status.Enabled = true
 			}
 		}
 		if v, _, e := k.GetStringValue("HTTPS_PROXY"); e == nil && v != "" {
-			status.HTTPSProxy = v
+			status.HTTPSProxy = stripUserinfo(v)
 		}
 		if v, _, e := k.GetStringValue("NO_PROXY"); e == nil && v != "" {
 			status.NoProxy = v
@@ -93,9 +100,39 @@ func currentPlatform() (Status, error) {
 	return status, nil
 }
 
-func buildProxyServer(cfg Config) string {
-	httpProxy := cfg.HTTPProxy
-	httpsProxy := cfg.HTTPSProxy
+// proxyURL 拼上账号密码（和 csy_proxy_util.Config.ProxyURL 行为一致）。
+func (c Config) proxyURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || (c.Username == "" && c.Password == "") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return raw
+	}
+	u.User = url.UserPassword(c.Username, c.Password)
+	return u.String()
+}
+
+// stripUserinfo 去掉 URL 里的 user:pass。
+// Windows 系统代理不支持认证，写进 ProxyServer 反而会让客户端连不上。
+func stripUserinfo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+func buildProxyServer(httpProxy, httpsProxy string) string {
+	// 系统代理（Internet 选项）不支持认证，去掉 user:pass 再写。
+	httpProxy = stripUserinfo(httpProxy)
+	httpsProxy = stripUserinfo(httpsProxy)
 	if httpsProxy == "" {
 		httpsProxy = httpProxy
 	}

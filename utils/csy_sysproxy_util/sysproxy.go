@@ -16,13 +16,17 @@ type Config struct {
 	HTTPProxy  string `json:"httpProxy"`
 	HTTPSProxy string `json:"httpsProxy"`
 	NoProxy    string `json:"noProxy"`
+	// Username / Password 代理认证账号密码（可选），只写进环境变量。
+	// Windows 系统代理（Internet 选项）本身不支持认证，地址里的 user:pass 会被去掉。
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 // Status 当前全局代理状态
 type Status struct {
-	Enabled bool   `json:"enabled"`
-	Server  string `json:"server"`
-	Override string `json:"override"`
+	Enabled    bool   `json:"enabled"`
+	Server     string `json:"server"`
+	Override   string `json:"override"`
 	HTTPProxy  string `json:"httpProxy"`
 	HTTPSProxy string `json:"httpsProxy"`
 	NoProxy    string `json:"noProxy"`

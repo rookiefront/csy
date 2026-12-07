@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,20 +48,50 @@ func TestBuildPresets(t *testing.T) {
 		"system-images;android-30;default;x86",
 	}
 	presets := BuildPresets(devices, images)
-	if len(presets) == 0 || len(presets) > 6 {
-		t.Fatalf("预设数量不对：%d", len(presets))
+	if len(presets) != len(androidVersions) {
+		t.Fatalf("每个 Android 版本都应该有一个预设：%d", len(presets))
 	}
-	found := false
+	byAPI := make(map[string]Preset, len(presets))
 	for _, p := range presets {
-		if p.Device == "pixel_9" && p.Image == "system-images;android-34;google_apis_playstore;x86_64" {
-			found = true
-			if p.Label == "" || p.ID == "" {
-				t.Fatalf("预设字段不完整：%+v", p)
-			}
+		if p.Label == "" || p.ID == "" || p.Name == "" || p.Device == "" || p.Image == "" {
+			t.Fatalf("预设字段不完整：%+v", p)
+		}
+		byAPI[ImageAPINumber(p.Image)] = p
+	}
+	for _, v := range androidVersions {
+		p, ok := byAPI[fmt.Sprint(v.API)]
+		if !ok {
+			t.Fatalf("缺少 Android %d 的预设：%+v", v.API, presets)
+		}
+		if !strings.Contains(p.Label, v.Name) {
+			t.Fatalf("预设标签应该带版本名：%+v", p)
 		}
 	}
-	if !found {
-		t.Fatalf("应该包含 pixel_9 + Android 34 Play Store：%+v", presets)
+	// 已装镜像优先复用
+	if p := byAPI["34"]; p.Device != "pixel_9" || p.Image != "system-images;android-34;google_apis_playstore;x86_64" {
+		t.Fatalf("API 34 预设不对：%+v", p)
+	}
+	// 没装的版本也要有预设，默认 google_apis
+	if p := byAPI["36"]; p.Image != "system-images;android-36;google_apis;x86_64" {
+		t.Fatalf("API 36 应该默认 google_apis：%+v", p)
+	}
+	// 没有已装镜像时也能按版本生成预设
+	if got := BuildPresets(devices, nil); len(got) != len(androidVersions) {
+		t.Fatalf("没有镜像也应该生成全部版本预设：%d", len(got))
+	}
+}
+
+func TestProxyArgsWithAuth(t *testing.T) {
+	res := Resolver{Env: func(key, fallback string) string {
+		if key == "HTTPS_PROXY" {
+			return "http://u:p%40ss@127.0.0.1:7890"
+		}
+		return fallback
+	}}
+	got := strings.Join(res.proxyArgs(), " ")
+	want := "--proxy=http --proxy_host=127.0.0.1 --proxy_port=7890 --proxy_user=u --proxy_pass=p@ss"
+	if got != want {
+		t.Fatalf("sdkmanager 代理参数不对：\n%s\n%s", got, want)
 	}
 }
 

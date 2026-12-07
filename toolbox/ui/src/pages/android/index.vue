@@ -236,6 +236,20 @@ function imageFor(api) {
   return `system-images;android-${api};${verTag.value};${verABI.value}`
 }
 
+// 选中预设时把版本 / 设备 / 镜像类型一起同步过去。
+function applyPreset(p) {
+  if (!p) return
+  if (p.name) form.name = p.name
+  if (p.device) form.device = p.device
+  const parts = (p.image || '').split(';')
+  if (parts.length >= 4) {
+    const api = Number(String(parts[1] || '').replace('android-', ''))
+    if (api) verAPI.value = api
+    if (parts[2]) verTag.value = parts[2]
+    if (parts[3]) verABI.value = parts[3]
+  }
+}
+
 function versionInstalled(api) {
   return (options.images || []).includes(imageFor(api))
 }
@@ -314,12 +328,12 @@ async function openCreate() {
       return
     }
     Object.assign(options, res.data || {})
-    if (options.devices?.length) {
-      form.device = options.devices[0]
-    }
     if (options.presets?.length) {
-      form.name = options.presets[0].name
+      applyPreset(options.presets[0])
     } else {
+      if (options.devices?.length) {
+        form.device = options.devices[0]
+      }
       form.name = ''
     }
   } catch (e) {

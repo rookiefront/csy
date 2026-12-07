@@ -24,14 +24,20 @@ type Config struct {
 	HTTPProxy  string `json:"httpProxy"`
 	HTTPSProxy string `json:"httpsProxy"`
 	NoProxy    string `json:"noProxy"`
+	// Username / Password 代理认证账号密码（可选）。
+	// 代理地址里已经带了 user:pass 的，以地址里的为准。
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 // Empty 什么都没配
 func (c Config) Empty() bool {
-	return c.HTTPProxy == "" && c.HTTPSProxy == "" && c.NoProxy == ""
+	return c.HTTPProxy == "" && c.HTTPSProxy == "" && c.NoProxy == "" &&
+		c.Username == "" && c.Password == ""
 }
 
 // Normalize 去空格并校验：代理地址必须是 http / https / socks5 的 URL。
+// 账号密码不裁剪空格（密码里可能本来就有空格）。
 func (c *Config) Normalize() error {
 	c.HTTPProxy = strings.TrimSpace(c.HTTPProxy)
 	c.HTTPSProxy = strings.TrimSpace(c.HTTPSProxy)
@@ -53,16 +59,33 @@ func (c *Config) Normalize() error {
 	return nil
 }
 
-// Env 返回要注入的环境变量（空项不写）。
+// ProxyURL 把账号密码拼进代理地址（URL 编码）。地址里已经带认证的保持原样；
+// 没配账号密码时原样返回。给子进程环境、http.Transport 等复用。
+func (c Config) ProxyURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || (c.Username == "" && c.Password == "") {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return raw
+	}
+	u.User = url.UserPassword(c.Username, c.Password)
+	return u.String()
+}
+
+// Env 返回要注入的环境变量（空项不写）。账号密码会拼进代理地址。
 func (c Config) Env() map[string]string {
 	out := make(map[string]string)
 	if c.HTTPProxy != "" {
-		out[EnvHTTPProxy] = c.HTTPProxy
-		out["http_proxy"] = c.HTTPProxy
+		v := c.ProxyURL(c.HTTPProxy)
+		out[EnvHTTPProxy] = v
+		out["http_proxy"] = v
 	}
 	if c.HTTPSProxy != "" {
-		out[EnvHTTPSProxy] = c.HTTPSProxy
-		out["https_proxy"] = c.HTTPSProxy
+		v := c.ProxyURL(c.HTTPSProxy)
+		out[EnvHTTPSProxy] = v
+		out["https_proxy"] = v
 	}
 	if c.NoProxy != "" {
 		out[EnvNoProxy] = c.NoProxy

@@ -236,11 +236,32 @@ function imageFor(api) {
   return `system-images;android-${api};${verTag.value};${verABI.value}`
 }
 
-// 选中预设时把版本 / 设备 / 镜像类型一起同步过去。
+function sanitizeNamePart(s) {
+  return String(s || '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '')
+}
+
+// 名称结尾带上当前安卓版本；切换版本时替换旧后缀，不重复叠加。
+function syncNameVersion() {
+  const version = versions.value.find(v => v.api === verAPI.value)
+  const suffix = sanitizeNamePart(version?.name)
+  if (!suffix) return
+  let name = (form.name || '').trim()
+  if (!name) return
+  for (const item of versions.value) {
+    const old = sanitizeNamePart(item.name)
+    if (old && name.endsWith('_' + old)) {
+      name = name.slice(0, -(old.length + 1))
+      break
+    }
+  }
+  form.name = `${name}_${suffix}`
+}
+
+// 选中预设时把版本 / 设备 / 镜像类型一起同步过去；名称结尾补上安卓版本。
 function applyPreset(p) {
   if (!p) return
-  if (p.name) form.name = p.name
   if (p.device) form.device = p.device
+  if (p.name) form.name = p.name
   const parts = (p.image || '').split(';')
   if (parts.length >= 4) {
     const api = Number(String(parts[1] || '').replace('android-', ''))
@@ -248,6 +269,7 @@ function applyPreset(p) {
     if (parts[2]) verTag.value = parts[2]
     if (parts[3]) verABI.value = parts[3]
   }
+  syncNameVersion()
 }
 
 function versionInstalled(api) {
@@ -530,7 +552,7 @@ onMounted(() => {
           </el-select>
         </el-form-item>
         <el-form-item label="Android 版本">
-          <el-select v-model="verAPI" filterable style="width: 320px">
+          <el-select v-model="verAPI" filterable style="width: 320px" @change="syncNameVersion">
             <el-option v-for="v in versions" :key="v.api"
                        :label="`${v.name}（API ${v.api}）${v.installed ? ' · 已安装' : ' · 需下载'}`"
                        :value="v.api"></el-option>

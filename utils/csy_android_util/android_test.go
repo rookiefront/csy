@@ -66,6 +66,9 @@ func TestBuildPresets(t *testing.T) {
 		if !strings.Contains(p.Label, v.Name) {
 			t.Fatalf("预设标签应该带版本名：%+v", p)
 		}
+		if want := "_" + SanitizeAVDName(v.Name); !strings.HasSuffix(p.Name, want) {
+			t.Fatalf("AVD 名称应该以安卓版本结尾（要 %s）：%+v", want, p)
+		}
 	}
 	// 已装镜像优先复用
 	if p := byAPI["34"]; p.Device != "pixel_9" || p.Image != "system-images;android-34;google_apis_playstore;x86_64" {

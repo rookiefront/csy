@@ -318,7 +318,7 @@ func BuildPresets(devices, images []string) []Preset {
 		if !installed {
 			image = SystemImage(v.API, "google_apis", abi)
 		}
-		name := SanitizeAVDName(PrettyDevice(device) + "_API_" + fmt.Sprint(v.API))
+		name := SanitizeAVDName(PrettyDevice(device) + "_API_" + fmt.Sprint(v.API) + "_" + v.Name)
 		desc := "设备：" + device + " · 镜像：" + image
 		if !installed {
 			desc += "（创建时自动下载）"

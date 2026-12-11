@@ -21,6 +21,15 @@ csy 是个人 Go 通用库：module `github.com/front-ck996/csy`，远程 `git@g
 
 ## 3. 发布：打 tag 必推送，且更新 README
 
+**调试期间一律用 `replace` 指到本地代码（作者令 2026-12-11）**：宿主项目的 `go.mod` 里加
+
+```
+replace github.com/front-ck996/csy => D:\code\go\csy
+```
+
+改完直接在本机宿主（8901 面板 / 站点）编译、部署、实测；这期间**不打 tag、不 `git push`、不用 `go get`**（也就绕开了 goproxy.cn 下载失败）。
+本机实测通过之后，才删掉 `replace`、更新版本号打 tag 推送、宿主改回正式版本。
+
 每次发布按这个顺序，缺一不算发完：
 
 1. 改动过的包 `go vet` + `go test` 通过（仓库里有历史坏包，如 `browserSpider`、`0_test/cmd_run_start_exe`，不必顺手修，但别新增），代码提交；

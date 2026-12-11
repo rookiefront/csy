@@ -41,6 +41,7 @@ HTTP 接口代理、文件保存接口、下载、字符集/加解密、运行�
 | `utils/csy_android_util` | Android SDK / AVD 模拟器 |
 | `utils/csy_jdk_util` | 本机 JDK 安装 / 切换 |
 | `utils/csy_flutter_util` | Flutter 环境 |
+| `utils/csy_apidoc_util` | 接口文档数据源：手写清单 / gin 路由表生成 + OpenAPI + Knife4j |
 | `browserSpider` | chromedp 浏览器抓取 |
 | `proxy_service` | 通用代理服务（transport / 取响应体） |
 | `common_handle/cmd` | 命令行执行 |

@@ -1,20 +1,30 @@
 // Package csy_apidoc_util 是可复用的「接口文档」数据源：
 // 一份接口清单（方法 / 路径 / 分组 / 说明 / 示例请求体 / 查询参数 / 是否要登录），
-// 列表页、搜索、OpenAPI(swagger.json) 都由这一份生成，避免文档和实现各写一遍。
+// 列表页、搜索、OpenAPI(swagger.json)、Knife4j 页面都由这一份生成，避免文档和实现各写一遍。
 //
-// 原来这套清单在 ts_scrip_global_api_site 的 server/api_docs.go 里，2026-12-11
-// 移到 csy，站点和 local_server（8901）共用：
+// 清单有两种来源：
 //
-//	csy_apidoc_util.RApi(r.Group("/api/apidocs"), csy_apidoc_util.Options{
-//	    Title:      "local_server API",
-//	    CookieName: "gapi_auth",
-//	})
+//   - 手写清单 Catalog()：对外提供、需要逐条写说明的接口（如 ts_scrip_global_api_site）；
+//   - 路由表生成 CatalogFromGin()：自己的服务 / 面板，接口就是代码里注册的那些。
+//
+// 注册到宿主项目：
+//
+//	// 手写清单
+//	csy_apidoc_util.RApi(r.Group("/apidocs"), csy_apidoc_util.Options{Title: "site API", CookieName: "gapi_auth"})
+//
+//	// 路由表生成（清单每次请求现取）
+//	csy_apidoc_util.RApiWith(r.Group("/apidocs"), csy_apidoc_util.Options{Title: "panel API"},
+//	    func() []csy_apidoc_util.Entry {
+//	        return csy_apidoc_util.CatalogFromGin(engine, csy_apidoc_util.GinOptions{Prefixes: []string{"/api"}})
+//	    })
+//
+//	// Knife4j 页面 + swagger.json 挂在同一前缀下
+//	csy_apidoc_util.MountKnife4j(r.Group("/apidocs"), "/ui", "panel", spec)
 //
 // 注册后得到 GET .../list（分组清单）和 GET .../openapi（OpenAPI 3.0）。
 package csy_apidoc_util
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -262,14 +272,20 @@ func Catalog() []Entry {
 
 // Grouped 按 Tag 归组，返回分组和接口总数。
 func Grouped() ([]Group, int) {
-	groups := make([]Group, 0, len(tagOrder))
-	index := make(map[string]int, len(tagOrder))
-	for _, name := range tagOrder {
+	return GroupedEntries(Catalog(), tagOrder)
+}
+
+// GroupedEntries 按 Tag 归组；order 里的分组排前面（顺序固定），
+// 其它分组按第一次出现的顺序追加。order 为空时全按出现顺序。
+func GroupedEntries(entries []Entry, order []string) ([]Group, int) {
+	groups := make([]Group, 0, len(order))
+	index := make(map[string]int, len(order))
+	for _, name := range order {
 		index[name] = len(groups)
 		groups = append(groups, Group{Name: name})
 	}
 	total := 0
-	for _, item := range Catalog() {
+	for _, item := range entries {
 		i, ok := index[item.Tag]
 		if !ok {
 			groups = append(groups, Group{Name: item.Tag})
@@ -313,11 +329,15 @@ func BuildOpenAPI(opts OpenAPIOptions, entries []Entry) map[string]any {
 		if item.Method == "" || item.Method == "OPTIONS" {
 			continue
 		}
-		loginMark := "【公开】"
-		if item.Login {
-			loginMark = "【需要登录】"
+		summary := item.Summary
+		if summary == "" {
+			// 从路由表生成的清单没有手写说明，直接用路径当标题
+			summary = item.Path
 		}
 		description := item.Description
+		if description == "" && item.Login {
+			description = "需要登录（面板 Basic Auth）后调用。"
+		}
 		if !item.Login {
 			if description == "" {
 				description = "无需登录。"
@@ -326,13 +346,25 @@ func BuildOpenAPI(opts OpenAPIOptions, entries []Entry) map[string]any {
 			}
 		}
 
+		specPath := openAPIPath(item.Path)
 		op := map[string]any{
 			"tags":        []string{item.Tag},
-			"summary":     fmt.Sprintf("%s %s", loginMark, item.Summary),
+			"summary":     summary,
+			"operationId": operationID(item.Method, specPath),
 			"description": description,
 			"responses": map[string]any{
-				"200": map[string]any{"description": "成功"},
+				"200": map[string]any{
+					"description": "成功",
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{"type": "object"},
+						},
+					},
+				},
 			},
+		}
+		if pathParams := pathParamsOf(specPath); len(pathParams) > 0 {
+			op["parameters"] = pathParams
 		}
 		if item.Login && opts.CookieName != "" {
 			op["security"] = []any{map[string]any{"cookieAuth": []string{}}}
@@ -348,36 +380,43 @@ func BuildOpenAPI(opts OpenAPIOptions, entries []Entry) map[string]any {
 					},
 				},
 			}
-		}
-		if len(item.Query) > 0 {
-			params := make([]any, 0, len(item.Query))
-			for _, q := range item.Query {
-				params = append(params, map[string]any{
-					"name":        q.Name,
-					"in":          "query",
-					"required":    q.Required,
-					"description": q.Desc,
-					"schema":      map[string]any{"type": "string"},
-				})
+		} else if m := strings.ToUpper(item.Method); m == "POST" || m == "PUT" || m == "PATCH" {
+			// 没有手写示例的写接口也给一个空对象，Knife4j 调试时才默认按 JSON 发
+			op["requestBody"] = map[string]any{
+				"content": map[string]any{
+					"application/json": map[string]any{
+						"schema": map[string]any{"type": "object"},
+					},
+				},
 			}
+		}
+		params, _ := op["parameters"].([]any)
+		for _, q := range item.Query {
+			params = append(params, map[string]any{
+				"name":        q.Name,
+				"in":          "query",
+				"required":    q.Required,
+				"description": q.Desc,
+				"schema":      map[string]any{"type": "string"},
+			})
+		}
+		if len(params) > 0 {
 			op["parameters"] = params
 		}
 
-		pathItem, _ := paths[item.Path].(map[string]any)
+		pathItem, _ := paths[specPath].(map[string]any)
 		if pathItem == nil {
 			pathItem = make(map[string]any)
-			paths[item.Path] = pathItem
+			paths[specPath] = pathItem
 		}
 		pathItem[strings.ToLower(item.Method)] = op
 	}
 
 	tags := opts.Tags
 	if len(tags) == 0 {
-		seen := make(map[string]bool, len(tagOrder))
-		for _, name := range tagOrder {
-			seen[name] = true
-			tags = append(tags, name)
-		}
+		// 按清单里第一次出现的顺序排 tag：站点手写清单本身就是按分类排好的，
+		// 面板这种从路由表生成的清单也不会混进空分类。
+		seen := make(map[string]bool, len(entries))
 		for _, item := range entries {
 			if !seen[item.Tag] {
 				seen[item.Tag] = true
@@ -401,18 +440,57 @@ func BuildOpenAPI(opts OpenAPIOptions, entries []Entry) map[string]any {
 		"tags":    tagItems,
 		"paths":   paths,
 	}
+	// Knife4j 4.5 没有 components 时接口详情页会渲染成空白，这里总是带上；
+	// 需要登录时再补 securitySchemes。
+	schemas := map[string]any{"schemas": map[string]any{}}
 	if opts.CookieName != "" {
-		spec["components"] = map[string]any{
-			"securitySchemes": map[string]any{
-				"cookieAuth": map[string]any{
-					"type": "apiKey",
-					"in":   "cookie",
-					"name": opts.CookieName,
-				},
+		schemas["securitySchemes"] = map[string]any{
+			"cookieAuth": map[string]any{
+				"type": "apiKey",
+				"in":   "cookie",
+				"name": opts.CookieName,
 			},
 		}
 	}
+	spec["components"] = schemas
 	return spec
+}
+
+// operationID 生成稳定、唯一的 operationId（Knife4j 靠它定位接口详情）。
+//
+//	GET /api/firewall/china → get_api_firewall_china
+func operationID(method, path string) string {
+	replacer := strings.NewReplacer("/", "_", "-", "_", ".", "_", "{", "", "}", "", "*", "", ":", "")
+	return strings.ToLower(method) + replacer.Replace(path)
+}
+
+// openAPIPath 把 gin 的路径参数写法转成 OpenAPI 的写法：
+// /api/x/:id → /api/x/{id}，/api/x/*rest → /api/x/{rest}。
+// 不转的话 Knife4j 解析不了，整个接口详情页会是空白。
+func openAPIPath(path string) string {
+	segs := strings.Split(path, "/")
+	for i, seg := range segs {
+		if strings.HasPrefix(seg, ":") || strings.HasPrefix(seg, "*") {
+			segs[i] = "{" + strings.TrimLeft(seg, ":*") + "}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+// pathParamsOf 为 {xxx} 形式的路径参数生成 OpenAPI 参数定义（in: path，必填）。
+func pathParamsOf(path string) []any {
+	var out []any
+	for _, seg := range strings.Split(path, "/") {
+		if len(seg) > 2 && strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			out = append(out, map[string]any{
+				"name":     strings.TrimSuffix(strings.TrimPrefix(seg, "{"), "}"),
+				"in":       "path",
+				"required": true,
+				"schema":   map[string]any{"type": "string"},
+			})
+		}
+	}
+	return out
 }
 
 // Options 注册接口时的站点信息。
@@ -428,9 +506,20 @@ type Options struct {
 //
 //	GET <group>/list     分组清单（页面用）
 //	GET <group>/openapi  OpenAPI 3.0 文档
+//
+// 清单来自手写的 Catalog。
 func RApi(r *gin.RouterGroup, opts Options) {
+	RApiWith(r, opts, Catalog)
+}
+
+// RApiWith 和 RApi 一样，但清单由调用方提供（例如 CatalogFromGin 从路由表生成）。
+// 清单在每次请求时现取，后注册的路由也会算进去。
+func RApiWith(r *gin.RouterGroup, opts Options, catalog func() []Entry) {
+	if catalog == nil {
+		catalog = Catalog
+	}
 	r.GET("/list", define_api.WrapHandler(func(c *define_api.BasicContext) {
-		groups, total := Grouped()
+		groups, total := GroupedEntries(catalog(), opts.Tags)
 		c.SendJsonOk(gin.H{"groups": groups, "total": total})
 	}))
 
@@ -442,6 +531,6 @@ func RApi(r *gin.RouterGroup, opts Options) {
 			Version:     opts.Version,
 			CookieName:  opts.CookieName,
 			Tags:        opts.Tags,
-		}, Catalog()))
+		}, catalog()))
 	}))
 }

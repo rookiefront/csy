@@ -47,11 +47,20 @@ func SwaggerConfig(openapiPath, name string) gin.H {
 }
 
 // MountKnife4j 把 Knife4j 页面挂到 g 上（prefix 例如 /api/apidocs/ui）。
-// 同时注册 prefix 和 prefix/*filepath：前者照顾不带斜杠的地址，后者走静态资源。
+// 不带斜杠的地址 301 到带斜杠：Knife4j 是用页面 pathname 推导配置地址的，
+// 只有以 / 结尾时推导才正确（否则会把 /ui 这一层当文件名切掉）。
 func MountKnife4j(g gin.IRoutes, prefix, name string, spec func() map[string]any) {
 	prefix = "/" + strings.Trim(prefix, "/")
 	h := Knife4jHandler(prefix, name, spec)
-	g.GET(prefix, h)
+	g.GET(prefix, func(c *gin.Context) {
+		// 用请求里的完整路径：prefix 只是挂载时的局部前缀（例如 /ui），
+		// 外面还有组前缀（/api/apidocs），不能直接拼 prefix。
+		to := c.Request.URL.Path + "/"
+		if q := c.Request.URL.RawQuery; q != "" {
+			to += "?" + q
+		}
+		c.Redirect(http.StatusMovedPermanently, to)
+	})
 	g.GET(prefix+"/*filepath", h)
 }
 
@@ -73,7 +82,13 @@ func Knife4jHandler(prefix string, name string, spec func() map[string]any) gin.
 	fileServer := http.FileServer(http.FS(sub))
 
 	return func(c *gin.Context) {
-		rel := strings.TrimPrefix(c.Param("filepath"), "/")
+		// Knife4j 在前端拼地址时会出现 "ui//v3/api-docs/swagger-config" 这种双斜杠
+		// （它把「以 / 结尾的 pathname」整体当目录再拼一层），这里统一折叠掉。
+		rel := c.Param("filepath")
+		for strings.Contains(rel, "//") {
+			rel = strings.ReplaceAll(rel, "//", "/")
+		}
+		rel = strings.Trim(rel, "/")
 		switch rel {
 		case "v3/api-docs/swagger-config":
 			// 用相对地址：页面在 <prefix>/ 下，浏览器按页面目录解析，

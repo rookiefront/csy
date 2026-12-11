@@ -10,7 +10,10 @@ package csy_flutter_util
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -31,19 +34,86 @@ type Emulator struct {
 type EnvLookup func(key, fallback string) string
 
 // BinPath 定位 flutter 可执行文件：FLUTTER_PATH 优先，否则用 PATH 上的 flutter。
+//
+// 配置值可以是可执行文件，也可以是 SDK 目录（面板上更常见的是填一个目录）：
+//
+//	G:\flutter                              → G:\flutter\bin\flutter.bat
+//	G:\flutter\flutter_windows_3.44.8-stable\flutter
+//	                                        → ...\flutter\bin\flutter.bat
+//	G:\flutter\bin                          → G:\flutter\bin\flutter.bat
+//	G:\flutter\bin\flutter.bat              → 原样使用
 func BinPath(lookup EnvLookup) string {
 	if lookup != nil {
 		if v := strings.TrimSpace(lookup("FLUTTER_PATH", "")); v != "" {
-			return v
+			return ResolveBin(v)
 		}
 	}
 	return "flutter"
 }
 
-// Version 取 Flutter 版本号（`flutter --version` 的第一行）。
+// ResolveBin 把「SDK 目录 / bin 目录 / 可执行文件 / 版本化安装目录」统一解析成
+// flutter 可执行文件的完整路径；解析不出来就返回 "flutter"，交给 PATH。
+func ResolveBin(raw string) string {
+	raw = strings.Trim(strings.TrimSpace(raw), `"`)
+	if raw == "" {
+		return "flutter"
+	}
+	if found := flutterBinAt(raw); found != "" {
+		return found
+	}
+
+	// 版本化安装目录：<root>\<版本目录>\flutter\bin\flutter.bat
+	entries, err := os.ReadDir(raw)
+	if err == nil {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+		// 有多个版本时用最新的那个（目录名倒序，flutter_windows_3.44.8 在 3.24 前面）
+		sort.Sort(sort.Reverse(sort.StringSlice(names)))
+		for _, name := range names {
+			if found := flutterBinAt(filepath.Join(raw, name, "flutter")); found != "" {
+				return found
+			}
+			if found := flutterBinAt(filepath.Join(raw, name)); found != "" {
+				return found
+			}
+		}
+	}
+	return "flutter"
+}
+
+// flutterBinAt 在给定目录 / 文件上找 flutter 可执行文件。
+func flutterBinAt(base string) string {
+	if info, err := os.Stat(base); err == nil && !info.IsDir() {
+		return base
+	}
+	candidates := []string{
+		filepath.Join(base, "bin", "flutter.bat"),
+		filepath.Join(base, "bin", "flutter.exe"),
+		filepath.Join(base, "bin", "flutter"),
+		filepath.Join(base, "flutter.bat"),
+		filepath.Join(base, "flutter.exe"),
+		filepath.Join(base, "flutter"),
+		filepath.Join(base, "flutter", "bin", "flutter.bat"),
+		filepath.Join(base, "flutter", "bin", "flutter"),
+	}
+	for _, path := range candidates {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return path
+		}
+	}
+	return ""
+}
+
+// Version 取 Flutter 版本号（`flutter --version` 里以 Flutter 开头的那一行）。
+// 首次运行会顺手下载 Dart SDK / 引擎，输出前面可能混着 "Resolving dependencies..."
+// 之类的提示，所以优先找带 "Flutter x.y.z" 的行。
 func Version(r Runner, bin string) (string, error) {
 	out, err := r.Run(bin, "--version")
-	line := strings.TrimSpace(firstNonEmptyLine(out))
+	line := versionLine(out)
 	if err != nil {
 		if line != "" {
 			return line, fmt.Errorf("flutter --version 执行失败：%w（%s）", err, line)
@@ -53,13 +123,23 @@ func Version(r Runner, bin string) (string, error) {
 	return line, nil
 }
 
-func firstNonEmptyLine(out string) string {
-	for _, line := range strings.Split(out, "\n") {
-		if line = strings.TrimSpace(line); line != "" {
+var flutterVersionRe = regexp.MustCompile(`(?i)^flutter\s+\d`)
+
+func versionLine(out string) string {
+	fallback := ""
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = line
+		}
+		if flutterVersionRe.MatchString(line) || strings.Contains(line, " • channel ") {
 			return line
 		}
 	}
-	return ""
+	return fallback
 }
 
 var emulatorLine = regexp.MustCompile(`^([^•]+?)\s*•\s*([^•]+?)\s*•\s*([^•]*?)\s*•\s*([^•]+)$`)

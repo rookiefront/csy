@@ -36,7 +36,7 @@ async function load() {
         value: item.value || '',
         effective: item.effective || '',
         default: item.default || '',
-        placeholder: '例如 D:\\flutter\\bin\\flutter.bat（留空 = PATH 上的 flutter）',
+        placeholder: '例如 D:\\dev_soft\\flutter（SDK 目录，自动找里面的 bin\\flutter.bat）；留空 = PATH 上的 flutter',
       }]
     }
   } catch (e) {

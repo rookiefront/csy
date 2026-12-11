@@ -33,7 +33,8 @@ func SwaggerConfig(openapiPath, name string) gin.H {
 	if name == "" {
 		name = "api"
 	}
-	configURL := strings.TrimSuffix(openapiPath, "/swagger.json") + "/v3/api-docs/swagger-config"
+	base := strings.TrimSuffix(openapiPath, "swagger.json")
+	configURL := base + "v3/api-docs/swagger-config"
 	return gin.H{
 		"configUrl":         configURL,
 		"oauth2RedirectUrl": "",

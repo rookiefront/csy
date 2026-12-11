@@ -75,7 +75,9 @@ func Knife4jHandler(prefix string, name string, spec func() map[string]any) gin.
 		rel := strings.TrimPrefix(c.Param("filepath"), "/")
 		switch rel {
 		case "v3/api-docs/swagger-config":
-			c.JSON(http.StatusOK, SwaggerConfig(prefix+"/swagger.json", name))
+			// 用相对地址：页面在 <prefix>/ 下，浏览器按页面目录解析，
+			// 不管外面挂了几层前缀（/api/apidocs/ui、/docs/ui ...）都不会错
+			c.JSON(http.StatusOK, SwaggerConfig("swagger.json", name))
 			return
 		case "swagger.json":
 			c.JSON(http.StatusOK, spec())

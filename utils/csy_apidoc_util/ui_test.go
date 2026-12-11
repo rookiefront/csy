@@ -41,7 +41,7 @@ func TestKnife4jHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cfg); err != nil {
 		t.Fatalf("swagger-config 不是 JSON：%v", err)
 	}
-	if cfg.URL != "/api/apidocs/ui/swagger.json" {
+	if cfg.URL != "swagger.json" {
 		t.Fatalf("swagger-config url 不对：%s", cfg.URL)
 	}
 

@@ -228,7 +228,6 @@ async function startJob(row) {
     jobDialog.value = false
     applyStatus(res.data)
     startWatch()
-    logVisible.value = true
     loadJobs()
   } catch (e) {
     ElMessage.error('启动失败：' + (e.message || e))
@@ -306,14 +305,10 @@ function isJobRunning(row) {
   return !!(status.running && status.name && status.name === row.name)
 }
 
-// 列表里直接看日志：日志是单例的，跑哪条显示哪条
+// 列表里直接看进度 / 日志：进度和日志都在这一个弹窗里
 function openJobLog(row) {
-  if (!status.log.length) {
-    ElMessage.info(isJobRunning(row) ? '这条任务刚启动，还没写日志' : '还没有日志，跑一次就有了')
-    return
-  }
   if (status.name && status.name !== row.name) {
-    ElMessage.info(`当前日志属于「${status.name}」，日志一次只保留最近一跑`)
+    ElMessage.info(`当前显示的是「${status.name}」最近一跑的进度和日志`)
   }
   openLog()
 }
@@ -456,8 +451,6 @@ onMounted(async () => {
   await loadHosts()
   await loadJobs()
   await loadStatus()
-  // 有任务在跑就直接把日志弹窗打开，省得手点
-  if (status.running) openLog()
 })
 
 onUnmounted(stopWatch)
@@ -630,34 +623,22 @@ onUnmounted(stopWatch)
       </template>
     </el-dialog>
 
-    <el-card shadow="never">
-      <template #header>
-        <div class="head">
-          <span>进度</span>
-          <span class="actions">
-            <el-tag size="small" :type="stateTag">{{ stateText }}</el-tag>
-            <el-button size="small" style="margin-left: 10px" :disabled="!status.log.length" @click="openLog">
-              日志（{{ status.log.length }}）
-            </el-button>
-            <el-button size="small" type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
-              {{ status.direction === 'watch' ? '停止' : '取消' }}
-            </el-button>
-          </span>
-        </div>
-      </template>
-
-      <div class="tip" v-if="status.startedAt">
-        开始 {{ status.startedAt }}
-        <span v-if="status.finishedAt">· 结束 {{ status.finishedAt }}</span>
-        <span v-if="status.host"> · {{ status.host }}（{{ directionText }}）</span>
-        <span v-if="status.dryRun" style="color: #e6a23c"> · DryRun</span>
+    <el-dialog v-model="logVisible" :title="status.name ? `同步进度 / 日志 · ${status.name}` : '同步进度 / 日志'" fullscreen>
+      <div class="run-head">
+        <el-tag size="small" :type="stateTag">{{ stateText }}</el-tag>
+        <span class="tip" v-if="status.startedAt">
+          开始 {{ status.startedAt }}
+          <span v-if="status.finishedAt">· 结束 {{ status.finishedAt }}</span>
+          <span v-if="status.host"> · {{ status.host }}（{{ directionText }}）</span>
+          <span v-if="status.dryRun" style="color: #e6a23c"> · DryRun</span>
+        </span>
       </div>
       <div class="tip" v-if="status.localDir">{{ status.localDir }} → {{ status.remoteDir }}</div>
 
       <el-progress v-if="status.running && (!isWatch || status.phase === 'upload' || status.phase === 'download' || status.phase === 'scan')"
-                   :percentage="percent" :stroke-width="14" style="margin-top: 12px"></el-progress>
+                   :percentage="percent" :stroke-width="14" style="margin-top: 10px"></el-progress>
       <el-progress v-if="!status.running && status.state === 'done'" :percentage="percent" :stroke-width="14"
-                   style="margin-top: 12px"></el-progress>
+                   style="margin-top: 10px"></el-progress>
 
       <div class="tip" v-if="status.total > 0" style="margin-top: 6px">
         {{ status.index }} / {{ status.total }} 个文件 · {{ humanBytes(status.bytes) }}
@@ -682,11 +663,12 @@ onUnmounted(stopWatch)
       <div class="tip" v-if="status.transport && status.transport !== 'sftp'">
         传输方式：{{ transportOf(status.transport) }}
       </div>
-    </el-card>
 
-    <el-dialog v-model="logVisible" :title="status.name ? `同步日志 · ${status.name}` : '同步日志'" fullscreen>
       <pre ref="logBox" class="log log-full">{{ status.log.length ? status.log.join('\n') : '还没有日志' }}</pre>
       <template #footer>
+        <el-button type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
+          {{ status.direction === 'watch' ? '停止' : '取消' }}
+        </el-button>
         <el-button @click="copyLog" :disabled="!status.log.length">复制全部</el-button>
         <el-button type="primary" @click="logVisible = false">关闭</el-button>
       </template>
@@ -787,11 +769,12 @@ onUnmounted(stopWatch)
   white-space: pre-wrap;
 }
 .devenv-page .log-full {
-  margin: 0;
-  height: calc(100vh - 150px);
+  margin: 10px 0 0;
+  height: calc(100vh - 300px);
   max-height: none;
   font-size: 13px;
   white-space: pre-wrap;
   word-break: break-all;
 }
+.devenv-page .run-head { display: flex; align-items: center; gap: 10px; }
 </style>

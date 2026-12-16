@@ -119,7 +119,8 @@ async function removeHost(row) {
 const jobs = ref([])
 const jobsLoading = ref(false)
 const runName = ref('')
-const jobsCard = ref(null)
+const jobDialog = ref(false)
+const editingJob = ref('')
 
 async function loadJobs() {
   jobsLoading.value = true
@@ -156,35 +157,35 @@ function jobPayload() {
 async function saveJob() {
   if (!runName.value.trim()) {
     ElMessage.warning('先给这套配置起个任务名（例如 app-docs），以后就按名字再跑')
-    return
+    return false
   }
   if (!run.host) {
     ElMessage.warning('先选一台远端主机')
-    return
+    return false
   }
   if (!run.localDir.trim() || !run.remoteDir.trim()) {
     ElMessage.warning('本地目录和远端目录都要填')
-    return
+    return false
   }
   try {
     const res = await request({ url: 'api/sync/jobs/save', method: 'post', data: jobPayload() })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '保存失败')
-      return
+      return false
     }
     jobs.value = res.data?.list || []
     const n = jobs.value.length
-    const name = runName.value.trim()
-    ElMessage.success(n > 1 ? `已保存「${name}」，常用任务里现在有 ${n} 条` : `已保存「${name}」，以后在「常用任务」里点开始就能再跑`)
-    // 保存完直接把列表滚出来，省得以为没存上
-    jobsCard.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    ElMessage.success(`已保存「${runName.value.trim()}」，常用任务里现在有 ${n} 条`)
+    jobDialog.value = false
+    return true
   } catch (e) {
     ElMessage.error('保存失败：' + (e.message || e))
+    return false
   }
 }
 
-// 编辑：把存好的配置填回表单
-function useJob(row) {
+// 把一条存好的任务填回表单
+function fillRun(row) {
   runName.value = row.name
   Object.assign(run, {
     host: row.host, direction: row.direction, localDir: row.localDir, remoteDir: row.remoteDir,
@@ -193,7 +194,23 @@ function useJob(row) {
     dryRun: row.direction === 'watch' ? false : !!row.dryRun,
     concurrency: row.concurrency || 4, pollSec: row.pollSec || 10,
   })
-  ElMessage.info(`已载入任务「${row.name}」，改完点「保存任务」`)
+}
+
+function resetRun() {
+  runName.value = ''
+  Object.assign(run, {
+    host: hosts.value[0]?.name || '', direction: 'push', localDir: '', remoteDir: '',
+    ignore: '*.log\ntmp/**\nnode_modules\n.git',
+    delete: false, force: false, dryRun: true, concurrency: 4, pollSec: 10,
+  })
+}
+
+// 新增 / 编辑任务：打开弹窗
+function openJob(row) {
+  editingJob.value = row?.name || ''
+  if (row) fillRun(row)
+  else resetRun()
+  jobDialog.value = true
 }
 
 // 直接跑存好的任务
@@ -208,7 +225,7 @@ async function startJob(row) {
       ElMessage.error(res.msg || '启动失败')
       return
     }
-    useJob(row)
+    jobDialog.value = false
     applyStatus(res.data)
     startWatch()
     logVisible.value = true
@@ -385,15 +402,7 @@ function stopWatch() {
   timer = null
 }
 
-async function startSync() {
-  if (!run.host) {
-    ElMessage.warning('先新增一台远端主机')
-    return
-  }
-  if (!run.localDir.trim() || !run.remoteDir.trim()) {
-    ElMessage.warning('本地目录和远端目录都要填')
-    return
-  }
+async function saveAndStart() {
   if (run.delete && !run.dryRun && run.direction !== 'both') {
     try {
       await ElMessageBox.confirm('勾了「删除目标端多出来的文件」，会真的删远端/本地文件，确定？', '小心', { type: 'warning' })
@@ -401,32 +410,10 @@ async function startSync() {
       return
     }
   }
+  if (!(await saveJob())) return
   starting.value = true
   try {
-    const ignore = run.ignore.split(/[\n,]/).map(s => s.trim()).filter(Boolean)
-    const res = await request({
-      url: 'api/sync/run',
-      method: 'post',
-      data: {
-        name: runName.value.trim(),
-        host: run.host, direction: run.direction,
-        localDir: run.localDir.trim(), remoteDir: run.remoteDir.trim(),
-        ignore, delete: run.delete, force: run.force,
-        dryRun: run.direction === 'watch' ? false : run.dryRun,
-        concurrency: Number(run.concurrency) || 4,
-        pollSec: Number(run.pollSec) || 10,
-      },
-    })
-    if (res.code !== 200) {
-      ElMessage.error(res.msg || '启动同步失败')
-      return
-    }
-    applyStatus(res.data)
-    startWatch()
-    openLog()
-    loadJobs()
-  } catch (e) {
-    ElMessage.error('启动同步失败：' + (e.message || e))
+    await startJob({ name: runName.value.trim() })
   } finally {
     starting.value = false
   }
@@ -502,18 +489,19 @@ onUnmounted(stopWatch)
       </el-table>
     </el-card>
 
-    <el-card ref="jobsCard" shadow="never" style="margin-bottom: 14px">
+    <el-card shadow="never" style="margin-bottom: 14px">
       <template #header>
         <div class="head">
           <span>常用任务（{{ jobs.length }}）</span>
           <span class="actions">
+            <el-button size="small" type="primary" @click="openJob()">新增任务</el-button>
             <el-button size="small" :loading="jobsLoading" @click="loadJobs">刷新</el-button>
           </span>
         </div>
       </template>
 
       <el-table :data="jobs" v-loading="jobsLoading" style="width: 100%"
-                empty-text="还没有常用任务：在下面填好配置，起个名字点「保存任务」，以后点开始就能再跑">
+                empty-text="还没有任务，点右上角「新增任务」建一条（可以存很多条）">
         <el-table-column prop="name" label="名称" width="160"></el-table-column>
         <el-table-column prop="host" label="主机" width="130"></el-table-column>
         <el-table-column label="方向" width="110">
@@ -539,33 +527,18 @@ onUnmounted(stopWatch)
         <el-table-column label="操作" width="190" fixed="right">
           <template #default="{ row }">
             <el-button link type="success" :disabled="status.running" @click="startJob(row)">开始</el-button>
-            <el-button link type="primary" @click="useJob(row)">编辑</el-button>
+            <el-button link type="primary" @click="openJob(row)">编辑</el-button>
             <el-button link type="danger" @click="removeJob(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
     </el-card>
 
-    <el-card shadow="never" style="margin-bottom: 14px">
-      <template #header>
-        <div class="head">
-          <span>同步目录</span>
-          <span class="actions">
-            <el-button size="small" type="primary" :loading="starting" :disabled="status.running" @click="startSync">
-              {{ run.direction === 'watch' ? '开始实时同步' : '开始同步' }}
-            </el-button>
-            <el-button size="small" :disabled="status.running" @click="saveJob">保存任务</el-button>
-            <el-button size="small" type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
-              {{ status.direction === 'watch' ? '停止' : '取消' }}
-            </el-button>
-          </span>
-        </div>
-      </template>
-
+    <el-dialog v-model="jobDialog" :title="editingJob ? `编辑任务「${editingJob}」` : '新增同步任务'" width="720px">
       <el-form label-width="96px">
         <el-form-item label="任务名">
           <el-input v-model="runName" style="width: 320px"
-                    placeholder="起个名字，例如 app-docs；点「保存任务」存进上面的列表（可以存好多条）"></el-input>
+                    placeholder="起个名字，例如 app-docs（任务可以存很多条）"></el-input>
           <span class="tip" style="margin-left: 10px">同一个名字再保存就是改这条任务</span>
         </el-form-item>
         <el-form-item label="远端主机">
@@ -622,7 +595,14 @@ onUnmounted(stopWatch)
           </span>
         </el-form-item>
       </el-form>
-    </el-card>
+      <template #footer>
+        <el-button @click="jobDialog = false">取消</el-button>
+        <el-button :disabled="status.running" @click="saveJob">保存</el-button>
+        <el-button type="primary" :loading="starting" :disabled="status.running" @click="saveAndStart">
+          {{ run.direction === 'watch' ? '保存并开始实时同步' : '保存并开始' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-card shadow="never">
       <template #header>
@@ -632,6 +612,9 @@ onUnmounted(stopWatch)
             <el-tag size="small" :type="stateTag">{{ stateText }}</el-tag>
             <el-button size="small" style="margin-left: 10px" :disabled="!status.log.length" @click="openLog">
               日志（{{ status.log.length }}）
+            </el-button>
+            <el-button size="small" type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
+              {{ status.direction === 'watch' ? '停止' : '取消' }}
             </el-button>
           </span>
         </div>

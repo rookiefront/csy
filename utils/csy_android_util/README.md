@@ -12,6 +12,7 @@ Package csy_android_util Android SDK / 模拟器（AVD）相关的小工具：
   - 列出已装的 AVD、设备定义、系统镜像
   - 启动 / 停止 AVD，创建 / 删除 AVD
   - 生成「设备 × 镜像」的创建预设
+  - 无线调试：配对码 / 二维码配对、mDNS 发现配对与连接服务
 
 只依赖调用方注入的 Runner（执行命令用）和 Env（取环境变量）， 不依赖 gin / 数据库，Flutter 那套在 csy_flutter_util
 里，两边互不引用。

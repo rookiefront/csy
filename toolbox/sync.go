@@ -1,0 +1,469 @@
+package toolbox
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/front-ck996/csy/define_api"
+	"github.com/front-ck996/csy/utils/csy_remote_sync_util"
+	"github.com/gin-gonic/gin"
+)
+
+// 远程同步：远端主机配置存 kv，页面上点「开始同步」跑后台任务，
+// 进度由 /sync/status 轮询。真正的增量逻辑在 csy_remote_sync_util。
+const syncHostsKey = "toolbox.sync.hosts"
+
+// SyncHost 一台远端机器。密码 / 私钥口令存 kv，读取接口只返回「有没有」。
+type SyncHost struct {
+	Name        string `json:"name"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	User        string `json:"user"`
+	Password    string `json:"password,omitempty"`
+	PrivateKey  string `json:"privateKey"`
+	Passphrase  string `json:"passphrase,omitempty"`
+	KnownHosts  string `json:"knownHosts"`
+	TimeoutSec  int    `json:"timeoutSec"`
+	Remark      string `json:"remark"`
+	HasPassword bool   `json:"hasPassword,omitempty"`
+	HasKey      bool   `json:"hasKey,omitempty"`
+}
+
+func (h SyncHost) config() csy_remote_sync_util.Config {
+	return csy_remote_sync_util.Config{
+		Name:       h.Name,
+		Host:       h.Host,
+		Port:       h.Port,
+		User:       h.User,
+		Password:   h.Password,
+		PrivateKey: h.PrivateKey,
+		Passphrase: h.Passphrase,
+		KnownHosts: h.KnownHosts,
+		TimeoutSec: h.TimeoutSec,
+	}
+}
+
+func loadSyncHosts() []SyncHost {
+	list := make([]SyncHost, 0, 8)
+	raw, ok, err := kv.Get(syncHostsKey)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return list
+	}
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return []SyncHost{}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func saveSyncHosts(list []SyncHost) error {
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return kv.Set(syncHostsKey, string(raw))
+}
+
+func findSyncHost(name string) (SyncHost, bool) {
+	name = strings.TrimSpace(name)
+	for _, h := range loadSyncHosts() {
+		if h.Name == name {
+			return h, true
+		}
+	}
+	return SyncHost{}, false
+}
+
+// publicSyncHosts 给页面看的列表：不返回密码 / 口令原文。
+func publicSyncHosts() []SyncHost {
+	list := loadSyncHosts()
+	out := make([]SyncHost, 0, len(list))
+	for _, h := range list {
+		h.HasPassword = h.Password != ""
+		h.HasKey = strings.TrimSpace(h.PrivateKey) != ""
+		h.Password = ""
+		h.Passphrase = ""
+		out = append(out, h)
+	}
+	return out
+}
+
+// syncStatus 一次同步任务的进度快照。
+type syncStatus struct {
+	Running    bool     `json:"running"`
+	State      string   `json:"state"` // idle / scanning / syncing / deleting / done / canceled / error
+	Host       string   `json:"host"`
+	Direction  string   `json:"direction"` // push / pull
+	LocalDir   string   `json:"localDir"`
+	RemoteDir  string   `json:"remoteDir"`
+	DryRun     bool     `json:"dryRun"`
+	Phase      string   `json:"phase"`
+	Path       string   `json:"path"`
+	Index      int      `json:"index"`
+	Total      int      `json:"total"`
+	Bytes      int64    `json:"bytes"`
+	TotalBytes int64    `json:"totalBytes"`
+	Uploaded   int      `json:"uploaded"`
+	Skipped    int      `json:"skipped"`
+	Deleted    int      `json:"deleted"`
+	Failed     string   `json:"error"`
+	StartedAt  string   `json:"startedAt"`
+	FinishedAt string   `json:"finishedAt"`
+	Log        []string `json:"log"`
+	Files      []string `json:"files"` // 这次动过的文件（最多 100 条）
+}
+
+var syncJob = struct {
+	sync.Mutex
+	status   syncStatus
+	stop     chan struct{}
+	stopping bool
+}{
+	status: syncStatus{State: "idle", Log: []string{}, Files: []string{}},
+}
+
+func syncSnapshot() syncStatus {
+	syncJob.Lock()
+	defer syncJob.Unlock()
+	out := syncJob.status
+	out.Log = append([]string{}, out.Log...)
+	out.Files = append([]string{}, out.Files...)
+	return out
+}
+
+// updateSync 改状态并顺便写日志（调用方不持锁）。
+func updateSync(apply func(*syncStatus)) {
+	syncJob.Lock()
+	defer syncJob.Unlock()
+	apply(&syncJob.status)
+}
+
+func logSync(format string, args ...any) {
+	line := time.Now().Format("15:04:05") + " " + fmt.Sprintf(format, args...)
+	syncJob.Lock()
+	defer syncJob.Unlock()
+	syncJob.status.Log = append(syncJob.status.Log, line)
+	if len(syncJob.status.Log) > 200 {
+		syncJob.status.Log = syncJob.status.Log[len(syncJob.status.Log)-200:]
+	}
+}
+
+type syncRequest struct {
+	Host        string   `json:"host"`
+	Direction   string   `json:"direction"` // push（默认）/ pull
+	LocalDir    string   `json:"localDir"`
+	RemoteDir   string   `json:"remoteDir"`
+	Ignore      []string `json:"ignore"`
+	Delete      bool     `json:"delete"`
+	Force       bool     `json:"force"`
+	DryRun      bool     `json:"dryRun"`
+	Concurrency int      `json:"concurrency"`
+}
+
+func startSyncRun(req syncRequest) (syncStatus, error) {
+	req.Host = strings.TrimSpace(req.Host)
+	req.LocalDir = strings.TrimSpace(req.LocalDir)
+	req.RemoteDir = strings.TrimSpace(req.RemoteDir)
+	req.Direction = strings.ToLower(strings.TrimSpace(req.Direction))
+	if req.Direction == "" {
+		req.Direction = "push"
+	}
+	if req.Direction != "push" && req.Direction != "pull" {
+		return syncStatus{}, fmt.Errorf("方向只能是 push 或 pull")
+	}
+	if req.Host == "" {
+		return syncStatus{}, fmt.Errorf("先选一台远端主机")
+	}
+	host, ok := findSyncHost(req.Host)
+	if !ok {
+		return syncStatus{}, fmt.Errorf("没有找到名为 %s 的远端主机", req.Host)
+	}
+	if req.LocalDir == "" {
+		return syncStatus{}, fmt.Errorf("本地目录必填")
+	}
+	if req.RemoteDir == "" {
+		return syncStatus{}, fmt.Errorf("远端目录必填")
+	}
+
+	syncJob.Lock()
+	if syncJob.status.Running {
+		syncJob.Unlock()
+		return syncStatus{}, fmt.Errorf("已经有一个同步任务在跑，等它结束或先取消")
+	}
+	stop := make(chan struct{})
+	syncJob.stop = stop
+	syncJob.stopping = false
+	syncJob.status = syncStatus{
+		Running:   true,
+		State:     "scanning",
+		Host:      host.Name,
+		Direction: req.Direction,
+		LocalDir:  req.LocalDir,
+		RemoteDir: req.RemoteDir,
+		DryRun:    req.DryRun,
+		Phase:     "scan",
+		StartedAt: time.Now().Format("2006-01-02 15:04:05"),
+		Log:       []string{},
+		Files:     []string{},
+	}
+	status := syncJob.status
+	syncJob.Unlock()
+
+	logSync("开始同步：%s → %s（%s）", req.LocalDir, req.RemoteDir, host.Name)
+	if req.DryRun {
+		logSync("DryRun：只统计，不会真的改文件")
+	}
+
+	go runSyncJob(req, host, stop)
+	return status, nil
+}
+
+func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
+	opt := csy_remote_sync_util.Options{
+		LocalDir:    req.LocalDir,
+		RemoteDir:   req.RemoteDir,
+		Ignore:      req.Ignore,
+		Delete:      req.Delete,
+		DryRun:      req.DryRun,
+		Force:       req.Force,
+		Concurrency: req.Concurrency,
+		Cancel: func() bool {
+			select {
+			case <-stop:
+				return true
+			default:
+				return false
+			}
+		},
+		Progress: func(p csy_remote_sync_util.Progress) {
+			updateSync(func(s *syncStatus) {
+				s.Phase = p.Phase
+				if p.Path != "" {
+					s.Path = p.Path
+				}
+				if p.Total > 0 {
+					s.Total = p.Total
+				}
+				if p.Index > 0 {
+					s.Index = p.Index
+				}
+				if p.Bytes > 0 {
+					s.Bytes = p.Bytes
+				}
+				if p.TotalBytes > 0 {
+					s.TotalBytes = p.TotalBytes
+				}
+				switch p.Phase {
+				case "upload", "download":
+					s.State = "syncing"
+				case "delete":
+					s.State = "deleting"
+				}
+			})
+		},
+	}
+
+	var (
+		res csy_remote_sync_util.Result
+		err error
+	)
+	if req.Direction == "pull" {
+		res, err = csy_remote_sync_util.Pull(host.config(), opt)
+	} else {
+		res, err = csy_remote_sync_util.Sync(host.config(), opt)
+	}
+
+	finished := time.Now().Format("2006-01-02 15:04:05")
+	updateSync(func(s *syncStatus) {
+		s.Running = false
+		s.FinishedAt = finished
+		s.Index = len(res.Uploaded)
+		s.Bytes = res.Bytes
+		s.Uploaded = len(res.Uploaded)
+		s.Skipped = res.Skipped
+		s.Deleted = len(res.Deleted)
+		files := make([]string, 0, 100)
+		for _, name := range res.Uploaded {
+			if len(files) >= 100 {
+				break
+			}
+			files = append(files, name)
+		}
+		for _, name := range res.Deleted {
+			if len(files) >= 100 {
+				break
+			}
+			files = append(files, "删除 "+name)
+		}
+		s.Files = files
+		switch {
+		case err == nil:
+			s.State = "done"
+			s.Phase = "done"
+			s.Path = ""
+		case err == csy_remote_sync_util.ErrCanceled:
+			s.State = "canceled"
+			s.Phase = "canceled"
+			s.Path = ""
+		default:
+			s.State = "error"
+			s.Failed = err.Error()
+		}
+	})
+	switch {
+	case err == nil:
+		logSync("完成：传了 %d 个，跳过 %d 个，删除 %d 个，共 %s，用时 %s",
+			len(res.Uploaded), res.Skipped, len(res.Deleted), humanBytes(res.Bytes), res.Elapsed)
+	case err == csy_remote_sync_util.ErrCanceled:
+		logSync("已取消（已经传完的不回滚）")
+	default:
+		logSync("失败：%v", err)
+	}
+}
+
+func stopSyncRun() syncStatus {
+	syncJob.Lock()
+	if syncJob.status.Running && syncJob.stop != nil {
+		if !syncJob.stopping {
+			syncJob.stopping = true
+			close(syncJob.stop)
+		}
+	}
+	syncJob.Unlock()
+	if syncJob.stopping {
+		logSync("收到取消请求，正在停…")
+	}
+	return syncSnapshot()
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	value := float64(n)
+	for _, u := range units {
+		value /= unit
+		if value < unit {
+			return fmt.Sprintf("%.1f %s", value, u)
+		}
+	}
+	return fmt.Sprintf("%.1f PB", value)
+}
+
+// mountSyncAPI 注册远程同步的接口（挂在 {prefix}/api/sync 下）。
+func mountSyncAPI(g *gin.RouterGroup) {
+	syncApi := g.Group("/sync")
+
+	syncApi.GET("/hosts", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		list := publicSyncHosts()
+		c.SendJsonOk(gin.H{"list": list, "count": len(list)})
+	}))
+
+	syncApi.POST("/hosts/save", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var req SyncHost
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.Host = strings.TrimSpace(req.Host)
+		req.User = strings.TrimSpace(req.User)
+		req.PrivateKey = strings.TrimSpace(req.PrivateKey)
+		req.KnownHosts = strings.TrimSpace(req.KnownHosts)
+		req.Remark = strings.TrimSpace(req.Remark)
+		if req.Name == "" {
+			c.SendJsonErr("名称必填（页面按名称选主机）")
+			return
+		}
+		if req.Host == "" {
+			c.SendJsonErr("远端地址必填")
+			return
+		}
+		if req.Port < 0 || req.Port > 65535 {
+			c.SendJsonErr("端口不合法")
+			return
+		}
+		if req.Port == 0 {
+			req.Port = 22
+		}
+		if req.User == "" {
+			req.User = "root"
+		}
+		list := loadSyncHosts()
+		replaced := false
+		for i := range list {
+			if list[i].Name != req.Name {
+				continue
+			}
+			// 页面不改密码 / 口令时留空：沿用原来的
+			if req.Password == "" {
+				req.Password = list[i].Password
+			}
+			if req.Passphrase == "" {
+				req.Passphrase = list[i].Passphrase
+			}
+			list[i] = req
+			replaced = true
+			break
+		}
+		if !replaced {
+			list = append(list, req)
+		}
+		if err := saveSyncHosts(list); err != nil {
+			c.SendJsonErr(err)
+			return
+		}
+		c.SendJsonOk(gin.H{"saved": true, "hosts": publicSyncHosts()})
+	}))
+
+	syncApi.POST("/hosts/delete", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		list := loadSyncHosts()
+		out := list[:0]
+		for _, h := range list {
+			if h.Name != req.Name {
+				out = append(out, h)
+			}
+		}
+		if err := saveSyncHosts(out); err != nil {
+			c.SendJsonErr(err)
+			return
+		}
+		c.SendJsonOk(gin.H{"deleted": true, "hosts": publicSyncHosts()})
+	}))
+
+	syncApi.POST("/run", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var req syncRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		status, err := startSyncRun(req)
+		if err != nil {
+			c.SendJsonErr(err)
+			return
+		}
+		c.SendJsonOk(status)
+	}))
+
+	syncApi.GET("/status", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		c.SendJsonOk(syncSnapshot())
+	}))
+
+	syncApi.POST("/stop", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		c.SendJsonOk(stopSyncRun())
+	}))
+}

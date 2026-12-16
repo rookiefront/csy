@@ -1,6 +1,7 @@
 package csy_remote_sync_util
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,11 @@ import (
 	"github.com/pkg/sftp"
 )
 
+// ErrCanceled 同步被 Options.Cancel 叫停。
+var ErrCanceled = errors.New("同步已取消")
+
+func canceled(opt Options) bool { return opt.Cancel != nil && opt.Cancel() }
+
 // Options 一次同步的参数。
 type Options struct {
 	LocalDir    string   // 本地目录（推）或落到哪个目录（拉）
@@ -25,6 +31,7 @@ type Options struct {
 	Force       bool     // 不比大小 / 时间，全部重传
 	Concurrency int      // 并行传输数，默认 4
 	Progress    func(Progress)
+	Cancel      func() bool // 每传一个文件问一次；返回 true 就停下来（页面「取消」用）
 }
 
 // Progress 进度回调（面板上显示「3/120 上传 a/b.txt」这类信息用）。
@@ -123,11 +130,17 @@ func Sync(cfg Config, opt Options) (Result, error) {
 		)
 		for _, item := range todo {
 			item := item
+			if canceled(opt) {
+				break
+			}
 			wg.Add(1)
 			sem <- struct{}{}
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
+				if canceled(opt) {
+					return
+				}
 				src := filepath.Join(localRoot, filepath.FromSlash(item.rel))
 				dst := path.Join(remoteRoot, item.rel)
 				if err := uploadFile(sftpClient, src, dst, item.info.Mode(), item.info.ModTime()); err != nil {
@@ -156,8 +169,16 @@ func Sync(cfg Config, opt Options) (Result, error) {
 			result.Elapsed = time.Since(start)
 			return result, firstErr
 		}
+		if canceled(opt) {
+			result.Elapsed = time.Since(start)
+			return result, ErrCanceled
+		}
 	} else {
 		for _, item := range todo {
+			if canceled(opt) {
+				result.Elapsed = time.Since(start)
+				return result, ErrCanceled
+			}
 			result.Uploaded = append(result.Uploaded, item.rel)
 			result.Bytes += item.info.Size()
 		}
@@ -175,6 +196,10 @@ func Sync(cfg Config, opt Options) (Result, error) {
 		}
 		sort.Strings(extra)
 		for _, rel := range extra {
+			if canceled(opt) {
+				result.Elapsed = time.Since(start)
+				return result, ErrCanceled
+			}
 			target := path.Join(remoteRoot, rel)
 			if opt.DryRun {
 				result.Deleted = append(result.Deleted, rel)
@@ -260,6 +285,10 @@ func Pull(cfg Config, opt Options) (Result, error) {
 	}
 
 	for index, item := range todo {
+		if canceled(opt) {
+			result.Elapsed = time.Since(start)
+			return result, ErrCanceled
+		}
 		if opt.DryRun {
 			result.Uploaded = append(result.Uploaded, item.rel)
 			result.Bytes += item.info.Size()
@@ -293,6 +322,10 @@ func Pull(cfg Config, opt Options) (Result, error) {
 		}
 		sort.Strings(extra)
 		for _, rel := range extra {
+			if canceled(opt) {
+				result.Elapsed = time.Since(start)
+				return result, ErrCanceled
+			}
 			if !opt.DryRun {
 				if err := os.Remove(filepath.Join(localRoot, filepath.FromSlash(rel))); err != nil {
 					return result, fmt.Errorf("删本地文件失败 %s：%w", rel, err)

@@ -25,4 +25,5 @@ type KV interface{ ... }
 type Option func(*options)
     func WithStore(get func(key string) (value string, ok bool, err error), ...) Option
 type ProxyProfile struct{ ... }
+type SyncHost struct{ ... }
 ```

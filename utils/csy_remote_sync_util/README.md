@@ -29,6 +29,7 @@ Package csy_remote_sync_util 用 SSH / SFTP 把目录同步到远端机器（或
   - 目标是 Windows 时 rename 不能覆盖，所以上传会先删目标文件再改名；
   - Delete 会删掉目标端多出来的文件，开之前先用 DryRun 看一眼要动哪些。
 
+var ErrCanceled = errors.New("同步已取消")
 func Dial(cfg Config) (*ssh.Client, *sftp.Client, error)
 type Config struct{ ... }
     func FindConfig(list []Config, name string) (Config, error)

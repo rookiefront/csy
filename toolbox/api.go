@@ -639,4 +639,7 @@ func mountAPI(group *gin.RouterGroup) {
 		}
 		c.SendJsonOk(gin.H{"deleted": true, "name": req.Name, "output": out})
 	}))
+
+	// 远程同步（远端主机管理 + 推/拉任务）
+	mountSyncAPI(g)
 }

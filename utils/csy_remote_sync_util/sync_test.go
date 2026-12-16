@@ -3,6 +3,7 @@ package csy_remote_sync_util
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -220,6 +221,32 @@ func TestDryRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(remote, "only.txt")); err == nil {
 		t.Fatal("dry-run 不该真写文件")
+	}
+}
+
+// 页面「取消」：Cancel 返回 true 后不再传文件，返回 ErrCanceled。
+func TestCancel(t *testing.T) {
+	local := t.TempDir()
+	remote := t.TempDir()
+	writeTestFile(t, filepath.Join(local, "a.txt"), "aaa")
+	writeTestFile(t, filepath.Join(local, "b.txt"), "bbb")
+
+	cfg, stop := startTestSFTP(t)
+	defer stop()
+
+	res, err := Sync(cfg, Options{
+		LocalDir:  local,
+		RemoteDir: remote,
+		Cancel:    func() bool { return true },
+	})
+	if !errors.Is(err, ErrCanceled) {
+		t.Fatalf("期望 ErrCanceled，实际 %v", err)
+	}
+	if len(res.Uploaded) != 0 {
+		t.Fatalf("取消后不该传文件：%+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "a.txt")); err == nil {
+		t.Fatal("取消后远端不该有文件")
 	}
 }
 

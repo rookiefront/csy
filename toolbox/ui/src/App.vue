@@ -9,6 +9,7 @@ const tabs = [
   { path: '/flutter', label: 'Flutter 环境' },
   { path: '/android', label: '安卓模拟器' },
   { path: '/proxy', label: '代理管理' },
+  { path: '/sync', label: '远程同步' },
 ]
 
 // 页面产物指纹（服务端由 toolbox.Handler 现算）：右上角显示一下，

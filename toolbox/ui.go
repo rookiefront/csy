@@ -6,7 +6,9 @@
 package toolbox
 
 import (
+	"crypto/sha1"
 	"embed"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -23,12 +25,49 @@ func FS() (fs.FS, error) {
 }
 
 // Handler 返回静态文件处理器；挂到哪个前缀下都能用（产物里是相对路径）。
+//
+// 缓存策略（这样 csy 发了新版页面，面板重启后刷新一下就能看到，不会被旧缓存卡住）：
+//   - index.html：no-cache，每次都要回源
+//   - assets/*：文件名带 hash，长期缓存
+//   - 响应头 X-Toolbox-Build：index.html 的指纹，用来核对服务端跑的是哪一版页面
 func Handler() (http.Handler, error) {
 	sub, err := FS()
 	if err != nil {
 		return nil, err
 	}
-	return http.FileServer(http.FS(sub)), nil
+	fileServer := http.FileServer(http.FS(sub))
+	build := buildStamp(sub)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if build != "" {
+			w.Header().Set("X-Toolbox-Build", build)
+		}
+		// 页面右上角用它显示「build xxxxxxxx」：没有这个文件的旧页面显示不出来。
+		if r.URL.Path == "/build.json" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+			_, _ = w.Write([]byte(`{"build":"` + build + `"}`))
+			return
+		}
+		switch {
+		case r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html"):
+			w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		case strings.Contains(r.URL.Path, "/assets/"):
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		default:
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	}), nil
+}
+
+// buildStamp 页面产物的指纹（index.html 的 sha1 前 12 位）。
+func buildStamp(sub fs.FS) string {
+	data, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		return ""
+	}
+	sum := sha1.Sum(data)
+	return hex.EncodeToString(sum[:])[:12]
 }
 
 // Register 把页面挂到 engine 的 prefix 下（例如 "/csy/devenv"）。

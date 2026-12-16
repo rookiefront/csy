@@ -93,10 +93,115 @@ func publicSyncHosts() []SyncHost {
 	return out
 }
 
+// 同步任务（目录 + 方向 + 选项）存 kv：一次配好多条，页面上点「开始」就能再跑，
+// 关掉面板 / 重启服务都还在。
+const syncJobsKey = "toolbox.sync.jobs"
+
+// SyncJob 一条常用的同步任务。
+type SyncJob struct {
+	Name        string   `json:"name"`
+	Host        string   `json:"host"`
+	Direction   string   `json:"direction"`
+	LocalDir    string   `json:"localDir"`
+	RemoteDir   string   `json:"remoteDir"`
+	Ignore      []string `json:"ignore"`
+	Delete      bool     `json:"delete"`
+	Force       bool     `json:"force"`
+	DryRun      bool     `json:"dryRun"`
+	Concurrency int      `json:"concurrency"`
+	PollSec     int      `json:"pollSec"`
+	LastRunAt   string   `json:"lastRunAt"` // 上次开始跑的时间
+	LastState   string   `json:"lastState"` // 上次结束时的状态
+	LastError   string   `json:"lastError"` // 上次失败的原因
+}
+
+// request 把任务转成一次运行参数。
+func (j SyncJob) request() syncRequest {
+	return syncRequest{
+		Name:        j.Name,
+		Host:        j.Host,
+		Direction:   j.Direction,
+		LocalDir:    j.LocalDir,
+		RemoteDir:   j.RemoteDir,
+		Ignore:      append([]string{}, j.Ignore...),
+		Delete:      j.Delete,
+		Force:       j.Force,
+		DryRun:      j.DryRun,
+		Concurrency: j.Concurrency,
+		PollSec:     j.PollSec,
+	}
+}
+
+func loadSyncJobs() []SyncJob {
+	list := make([]SyncJob, 0, 8)
+	raw, ok, err := kv.Get(syncJobsKey)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return list
+	}
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return []SyncJob{}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func saveSyncJobs(list []SyncJob) error {
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return kv.Set(syncJobsKey, string(raw))
+}
+
+func findSyncJob(name string) (SyncJob, bool) {
+	name = strings.TrimSpace(name)
+	for _, j := range loadSyncJobs() {
+		if j.Name == name {
+			return j, true
+		}
+	}
+	return SyncJob{}, false
+}
+
+// upsertSyncJob 新增或覆盖一条任务。
+func upsertSyncJob(job SyncJob) error {
+	list := loadSyncJobs()
+	replaced := false
+	for i := range list {
+		if list[i].Name == job.Name {
+			list[i] = job
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, job)
+	}
+	return saveSyncJobs(list)
+}
+
+// recordJobResult 把一次运行的结果记到任务上（任务名空就忽略）。
+func recordJobResult(name, state, errText string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	job, ok := findSyncJob(name)
+	if !ok {
+		return
+	}
+	job.LastState = state
+	job.LastError = errText
+	job.LastRunAt = time.Now().Format("2006-01-02 15:04:05")
+	_ = upsertSyncJob(job)
+}
+
 // syncStatus 一次同步任务的进度快照。
 type syncStatus struct {
 	Running    bool     `json:"running"`
 	State      string   `json:"state"` // idle / scanning / syncing / deleting / done / canceled / error
+	Name       string   `json:"name"`  // 任务名（常用任务来的才有）
 	Host       string   `json:"host"`
 	Direction  string   `json:"direction"` // push / pull
 	LocalDir   string   `json:"localDir"`
@@ -111,8 +216,9 @@ type syncStatus struct {
 	Uploaded   int      `json:"uploaded"`
 	Downloaded int      `json:"downloaded"`
 	Skipped    int      `json:"skipped"`
-	Passes     int      `json:"passes"`   // 实时同步跑了几轮
-	LastPass   string   `json:"lastPass"` // 实时同步最近一轮完成时间
+	Passes     int      `json:"passes"`    // 实时同步跑了几轮
+	LastPass   string   `json:"lastPass"`  // 实时同步最近一轮完成时间
+	Transport  string   `json:"transport"` // sftp / sftp-exec / ssh-exec
 	Deleted    int      `json:"deleted"`
 	Failed     string   `json:"error"`
 	StartedAt  string   `json:"startedAt"`
@@ -157,6 +263,7 @@ func logSync(format string, args ...any) {
 }
 
 type syncRequest struct {
+	Name        string   `json:"name"` // 任务名：从「常用任务」列表点开始时传名字
 	Host        string   `json:"host"`
 	Direction   string   `json:"direction"` // push（默认）/ pull / both / watch
 	LocalDir    string   `json:"localDir"`
@@ -174,6 +281,38 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 	req.LocalDir = strings.TrimSpace(req.LocalDir)
 	req.RemoteDir = strings.TrimSpace(req.RemoteDir)
 	req.Direction = strings.ToLower(strings.TrimSpace(req.Direction))
+	req.Name = strings.TrimSpace(req.Name)
+
+	// 只传了任务名（页面上「常用任务」点开始）：把存好的配置取出来
+	if req.Name != "" {
+		if job, ok := findSyncJob(req.Name); ok {
+			stored := job.request()
+			if req.Host == "" {
+				req.Host = stored.Host
+			}
+			if req.Direction == "" {
+				req.Direction = stored.Direction
+			}
+			if req.LocalDir == "" {
+				req.LocalDir = stored.LocalDir
+			}
+			if req.RemoteDir == "" {
+				req.RemoteDir = stored.RemoteDir
+			}
+			if len(req.Ignore) == 0 {
+				req.Ignore = stored.Ignore
+			}
+			if req.Concurrency == 0 {
+				req.Concurrency = stored.Concurrency
+			}
+			if req.PollSec == 0 {
+				req.PollSec = stored.PollSec
+			}
+			req.Delete = req.Delete || stored.Delete
+			req.Force = req.Force || stored.Force
+			req.DryRun = req.DryRun || stored.DryRun
+		}
+	}
 	if req.Direction == "" {
 		req.Direction = "push"
 	}
@@ -194,6 +333,14 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 		return syncStatus{}, fmt.Errorf("远端目录必填")
 	}
 
+	// 从列表里点开始的任务：把状态先标成 running
+	if job, ok := findSyncJob(req.Name); ok {
+		job.LastState = "running"
+		job.LastError = ""
+		job.LastRunAt = time.Now().Format("2006-01-02 15:04:05")
+		_ = upsertSyncJob(job)
+	}
+
 	syncJob.Lock()
 	if syncJob.status.Running {
 		syncJob.Unlock()
@@ -205,6 +352,7 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 	syncJob.status = syncStatus{
 		Running:   true,
 		State:     "scanning",
+		Name:      req.Name,
 		Host:      host.Name,
 		Direction: req.Direction,
 		LocalDir:  req.LocalDir,
@@ -314,6 +462,7 @@ func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
 		s.Downloaded = len(res.Downloaded)
 		s.Skipped = res.Skipped
 		s.Deleted = len(res.Deleted)
+		s.Transport = res.Transport
 		if req.Direction == "pull" {
 			s.Downloaded = len(res.Uploaded)
 			s.Uploaded = 0
@@ -364,10 +513,31 @@ func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
 		}
 		logSync("完成：上传 %d 个，下载 %d 个，跳过 %d 个，删除 %d 个，共 %s，用时 %s",
 			upCount, downCount, res.Skipped, len(res.Deleted), humanBytes(res.Bytes), res.Elapsed)
+		if res.Transport != "" && res.Transport != csy_remote_sync_util.TransportSFTP {
+			logSync("传输方式：%s", transportLabel(res.Transport))
+		}
 	case err == csy_remote_sync_util.ErrCanceled:
 		logSync("已取消（已经传完的不回滚）")
 	default:
 		logSync("失败：%v", err)
+	}
+	if req.Name != "" {
+		s := syncSnapshot()
+		recordJobResult(req.Name, s.State, s.Failed)
+	}
+}
+
+// transportLabel 页面 / 日志里显示的传输方式。
+func transportLabel(kind string) string {
+	switch kind {
+	case csy_remote_sync_util.TransportSFTP:
+		return "SFTP 子系统"
+	case csy_remote_sync_util.TransportSFTPExec:
+		return "直接 exec sftp-server（sshd 的 sftp 子系统没开）"
+	case csy_remote_sync_util.TransportSSHExec:
+		return "SSH 命令直连（远端没有 sftp 服务，和 Xftp 自动用 SCP 一个道理）"
+	default:
+		return kind
 	}
 }
 
@@ -446,6 +616,18 @@ func runRealtimeJob(req syncRequest, host SyncHost, stop chan struct{}) {
 				logSync("这一轮：上传 %d，下载 %d，跳过 %d",
 					len(res.Uploaded), len(res.Downloaded), res.Skipped)
 			}
+			if res.Transport != "" {
+				changed := false
+				updateSync(func(s *syncStatus) {
+					if s.Transport != res.Transport {
+						s.Transport = res.Transport
+						changed = true
+					}
+				})
+				if changed {
+					logSync("传输方式：%s", transportLabel(res.Transport))
+				}
+			}
 		},
 		OnError: func(err error) {
 			updateSync(func(s *syncStatus) { s.Failed = err.Error() })
@@ -483,6 +665,10 @@ func runRealtimeJob(req syncRequest, host SyncHost, stop chan struct{}) {
 		logSync("实时同步结束：%v", err)
 	} else {
 		logSync("实时同步已停止")
+	}
+	if req.Name != "" {
+		s := syncSnapshot()
+		recordJobResult(req.Name, s.State, s.Failed)
 	}
 }
 
@@ -641,6 +827,89 @@ func mountSyncAPI(g *gin.RouterGroup) {
 			return
 		}
 		c.SendJsonOk(csy_remote_sync_util.Probe(host.config()))
+	}))
+
+	syncApi.POST("/jobs/save", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var job SyncJob
+		if err := c.ShouldBindJSON(&job); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		job.Name = strings.TrimSpace(job.Name)
+		job.Host = strings.TrimSpace(job.Host)
+		job.LocalDir = strings.TrimSpace(job.LocalDir)
+		job.RemoteDir = strings.TrimSpace(job.RemoteDir)
+		job.Direction = strings.ToLower(strings.TrimSpace(job.Direction))
+		if job.Name == "" {
+			c.SendJsonErr("任务名必填（一条任务一个名字，可存多条）")
+			return
+		}
+		if job.Host == "" {
+			c.SendJsonErr("先选一台远端主机")
+			return
+		}
+		if _, ok := findSyncHost(job.Host); !ok {
+			c.SendJsonErr("没有找到名为 " + job.Host + " 的远端主机")
+			return
+		}
+		if job.LocalDir == "" {
+			c.SendJsonErr("本地目录必填")
+			return
+		}
+		if job.RemoteDir == "" {
+			c.SendJsonErr("远端目录必填")
+			return
+		}
+		if job.Direction == "" {
+			job.Direction = "push"
+		}
+		if job.Direction != "push" && job.Direction != "pull" && job.Direction != "both" && job.Direction != "watch" {
+			c.SendJsonErr("方向只能是 push、pull、both 或 watch")
+			return
+		}
+		if job.Concurrency <= 0 {
+			job.Concurrency = 4
+		}
+		if job.Direction == "watch" && job.PollSec < 2 {
+			job.PollSec = 10
+		}
+		old, _ := findSyncJob(job.Name)
+		job.LastRunAt = old.LastRunAt
+		job.LastState = old.LastState
+		job.LastError = old.LastError
+		if err := upsertSyncJob(job); err != nil {
+			c.SendJsonErr(err)
+			return
+		}
+		list := loadSyncJobs()
+		c.SendJsonOk(gin.H{"saved": true, "list": list, "count": len(list)})
+	}))
+
+	syncApi.POST("/jobs/delete", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		list := loadSyncJobs()
+		out := list[:0]
+		for _, j := range list {
+			if j.Name != req.Name {
+				out = append(out, j)
+			}
+		}
+		if err := saveSyncJobs(out); err != nil {
+			c.SendJsonErr(err)
+			return
+		}
+		c.SendJsonOk(gin.H{"deleted": true, "list": out, "count": len(out)})
+	}))
+
+	syncApi.GET("/jobs", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		list := loadSyncJobs()
+		c.SendJsonOk(gin.H{"list": list, "count": len(list)})
 	}))
 
 	syncApi.POST("/run", define_api.WrapHandler(func(c *define_api.BasicContext) {

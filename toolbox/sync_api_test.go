@@ -81,6 +81,60 @@ func TestSyncHostsAPI(t *testing.T) {
 		t.Fatalf("初始状态不对: %v", data)
 	}
 
+	// 常用任务：能存多条、能改、能删
+	out = do(http.MethodPost, "/api/sync/jobs/save",
+		`{"name":"docs","host":"vbox","direction":"watch","localDir":"D:\\docs","remoteDir":"/var/www/docs","pollSec":5}`)
+	if out["code"].(float64) != 200 {
+		t.Fatalf("保存任务失败: %v", out)
+	}
+	out = do(http.MethodPost, "/api/sync/jobs/save",
+		`{"name":"app","host":"vbox","direction":"push","localDir":"D:\\app","remoteDir":"/opt/app"}`)
+	if out["code"].(float64) != 200 {
+		t.Fatalf("保存第二条任务失败: %v", out)
+	}
+	out = do(http.MethodGet, "/api/sync/jobs", "")
+	jobs := out["data"].(map[string]any)["list"].([]any)
+	if len(jobs) != 2 {
+		t.Fatalf("任务没存成多条: %v", jobs)
+	}
+	// 同名再存 = 改这一条
+	out = do(http.MethodPost, "/api/sync/jobs/save",
+		`{"name":"app","host":"vbox","direction":"pull","localDir":"D:\\app2","remoteDir":"/opt/app2"}`)
+	if out["code"].(float64) != 200 {
+		t.Fatalf("改任务失败: %v", out)
+	}
+	jobs = out["data"].(map[string]any)["list"].([]any)
+	if len(jobs) != 2 {
+		t.Fatalf("同名保存变成了新增: %v", jobs)
+	}
+	var app map[string]any
+	for _, item := range jobs {
+		row := item.(map[string]any)
+		if row["name"] == "app" {
+			app = row
+		}
+	}
+	if app == nil || app["direction"] != "pull" || app["localDir"] != `D:\app2` {
+		t.Fatalf("任务没改成: %v", app)
+	}
+	// 缺名字不让存
+	out = do(http.MethodPost, "/api/sync/jobs/save", `{"name":"","host":"vbox","localDir":"x","remoteDir":"/y"}`)
+	if out["code"].(float64) == 200 {
+		t.Fatalf("空名字居然存上了: %v", out)
+	}
+	// 只传名字就能按存好的配置开跑（这里故意不给主机/目录，配置不全应该报错而不是瞎跑）
+	out = do(http.MethodPost, "/api/sync/run", `{"name":"nope"}`)
+	if out["code"].(float64) == 200 {
+		t.Fatalf("不存在的任务名居然启动了: %v", out)
+	}
+	out = do(http.MethodPost, "/api/sync/jobs/delete", `{"name":"app"}`)
+	if out["code"].(float64) != 200 {
+		t.Fatalf("删除任务失败: %v", out)
+	}
+	if len(loadSyncJobs()) != 1 {
+		t.Fatalf("删任务后条数不对: %v", loadSyncJobs())
+	}
+
 	// 缺参数的 run 要报错而不是真跑
 	out = do(http.MethodPost, "/api/sync/run", `{"host":"vbox","localDir":"","remoteDir":"/tmp"}`)
 	if out["code"].(float64) == 200 {

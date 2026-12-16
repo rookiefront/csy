@@ -25,13 +25,16 @@ Package csy_remote_sync_util 用 SSH / SFTP 把目录同步到远端机器（或
 
 注意：
   - 软链接不跟（避免跟着同步把远端目录搞乱）；
-  - 远端要开 sftp 子系统（Linux 一般自带，Windows 装 OpenSSH Server 也自带）；
+  - 优先走 sshd 的 sftp 子系统；子系统没开会自动直接 exec sftp-server； 连 sftp-server 都没有时退回「SSH
+    命令直连」（cat / mv / rm）， 所以不需要改远端配置也能同步（和 Xftp 自动用 SCP 一个道理）；
   - 目标是 Windows 时 rename 不能覆盖，所以上传会先删目标文件再改名；
   - Delete 会删掉目标端多出来的文件，开之前先用 DryRun 看一眼要动哪些。
 
+const TransportSFTP = "sftp" ...
 var ErrCanceled = errors.New("同步已取消")
 func Dial(cfg Config) (*ssh.Client, *sftp.Client, error)
 func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) error
+func DialFS(cfg Config) (*ssh.Client, remoteFS, string, error)
 type Config struct{ ... }
     func FindConfig(list []Config, name string) (Config, error)
     func LoadConfig(path string) ([]Config, error)

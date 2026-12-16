@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -60,7 +59,8 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 
 	var (
 		client     *ssh.Client
-		sftpClient *sftp.Client
+		sftpClient remoteFS
+		transport  string
 	)
 	closeClient := func() {
 		if sftpClient != nil {
@@ -86,14 +86,14 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 			return false
 		}
 		lastConnect = time.Now()
-		c, s, err := Dial(cfg)
+		c, s, kind, err := DialFS(cfg)
 		if err != nil {
 			if hooks.OnError != nil {
 				hooks.OnError(err)
 			}
 			return false
 		}
-		client, sftpClient = c, s
+		client, sftpClient, transport = c, s, kind
 		return true
 	}
 
@@ -104,7 +104,7 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 		if hooks.OnEvent != nil {
 			hooks.OnEvent("scan", "")
 		}
-		res, err := syncBothOnce(localRoot, remoteRoot, sftpClient, opt)
+		res, err := syncBothOnce(localRoot, remoteRoot, sftpClient, transport, opt)
 		if err == nil {
 			if hooks.OnPass != nil {
 				hooks.OnPass(res)

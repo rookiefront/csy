@@ -1,7 +1,7 @@
 <script setup>
 // 远程同步：远端主机管理 + 把本地目录推到远端（或拉回来），
 // 增量逻辑和接口都在 csy 的 csy_remote_sync_util / toolbox 里。
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../request'
 
@@ -73,7 +73,7 @@ async function saveHost() {
 const probeVisible = ref(false)
 const probing = ref('')
 const probe = reactive({
-  ssh: false, sftp: false, fallback: false, system: '',
+  ssh: false, sftp: false, fallback: false, transport: '', system: '', scp: false,
   servers: [], sshdSubsystem: '', error: '', hint: '',
 })
 
@@ -115,6 +115,137 @@ async function removeHost(row) {
   }
 }
 
+// ---------------- 常用任务（存多条，随时再跑） ----------------
+const jobs = ref([])
+const jobsLoading = ref(false)
+const runName = ref('')
+
+async function loadJobs() {
+  jobsLoading.value = true
+  try {
+    const res = await request({ url: 'api/sync/jobs' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '读取常用任务失败')
+      return
+    }
+    jobs.value = res.data?.list || []
+  } catch (e) {
+    ElMessage.error('读取常用任务失败：' + (e.message || e))
+  } finally {
+    jobsLoading.value = false
+  }
+}
+
+function jobPayload() {
+  return {
+    name: runName.value.trim(),
+    host: run.host,
+    direction: run.direction,
+    localDir: run.localDir.trim(),
+    remoteDir: run.remoteDir.trim(),
+    ignore: run.ignore.split(/[\n,]/).map(s => s.trim()).filter(Boolean),
+    delete: run.delete,
+    force: run.force,
+    dryRun: run.direction === 'watch' ? false : run.dryRun,
+    concurrency: Number(run.concurrency) || 4,
+    pollSec: Number(run.pollSec) || 10,
+  }
+}
+
+async function saveJob() {
+  if (!runName.value.trim()) {
+    ElMessage.warning('先给这套配置起个任务名（例如 app-docs），以后就按名字再跑')
+    return
+  }
+  if (!run.host) {
+    ElMessage.warning('先选一台远端主机')
+    return
+  }
+  if (!run.localDir.trim() || !run.remoteDir.trim()) {
+    ElMessage.warning('本地目录和远端目录都要填')
+    return
+  }
+  try {
+    const res = await request({ url: 'api/sync/jobs/save', method: 'post', data: jobPayload() })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '保存失败')
+      return
+    }
+    jobs.value = res.data?.list || []
+    ElMessage.success('已保存，以后在「常用任务」里点开始就行')
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e.message || e))
+  }
+}
+
+// 编辑：把存好的配置填回表单
+function useJob(row) {
+  runName.value = row.name
+  Object.assign(run, {
+    host: row.host, direction: row.direction, localDir: row.localDir, remoteDir: row.remoteDir,
+    ignore: (row.ignore || []).join('\n'),
+    delete: !!row.delete, force: !!row.force,
+    dryRun: row.direction === 'watch' ? false : !!row.dryRun,
+    concurrency: row.concurrency || 4, pollSec: row.pollSec || 10,
+  })
+  ElMessage.info(`已载入任务「${row.name}」，改完点「保存任务」`)
+}
+
+// 直接跑存好的任务
+async function startJob(row) {
+  if (status.running) {
+    ElMessage.warning('已经有一个同步任务在跑，先停掉它')
+    return
+  }
+  try {
+    const res = await request({ url: 'api/sync/run', method: 'post', data: { name: row.name } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '启动失败')
+      return
+    }
+    useJob(row)
+    applyStatus(res.data)
+    startWatch()
+    logVisible.value = true
+    loadJobs()
+  } catch (e) {
+    ElMessage.error('启动失败：' + (e.message || e))
+  }
+}
+
+async function removeJob(row) {
+  try {
+    await ElMessageBox.confirm(`删除常用任务 ${row.name}？只删配置，不动任何文件`, '删除', { type: 'warning' })
+  } catch (e) {
+    return
+  }
+  try {
+    const res = await request({ url: 'api/sync/jobs/delete', method: 'post', data: { name: row.name } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '删除失败')
+      return
+    }
+    jobs.value = res.data?.list || []
+    if (runName.value === row.name) runName.value = ''
+    ElMessage.success('已删除')
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e))
+  }
+}
+
+function jobStateText(s) {
+  return ({
+    running: '运行中', done: '完成', stopped: '已停止', canceled: '已取消', error: '失败', watching: '实时中',
+  }[s] || s || '—')
+}
+
+function jobStateTag(s) {
+  if (s === 'done' || s === 'watching') return 'success'
+  if (s === 'error') return 'danger'
+  if (s === 'running') return 'warning'
+  return 'info'
+}
+
 // ---------------- 同步任务 ----------------
 const run = reactive({
   host: '', direction: 'push', localDir: '', remoteDir: '',
@@ -128,11 +259,39 @@ const status = reactive({
   running: false, state: 'idle', host: '', direction: 'push',
   localDir: '', remoteDir: '', dryRun: false,
   phase: '', path: '', index: 0, total: 0, bytes: 0, totalBytes: 0,
-  uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, passes: 0, lastPass: '',
+  uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, passes: 0, lastPass: '', transport: '',
   error: '', startedAt: '', finishedAt: '',
   log: [], files: [],
 })
 let timer = null
+
+// 日志弹窗（全屏）
+const logVisible = ref(false)
+const logBox = ref(null)
+
+function scrollLog() {
+  const el = logBox.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+function openLog() {
+  logVisible.value = true
+  nextTick(scrollLog)
+}
+
+async function copyLog() {
+  try {
+    await navigator.clipboard.writeText(status.log.join('\n'))
+    ElMessage.success('日志已复制')
+  } catch (e) {
+    ElMessage.error('复制失败，手动选中复制吧')
+  }
+}
+
+// 实时双向里 DryRun 不生效，切过去就顺手关掉，别显示成勾着的
+watch(() => run.direction, dir => {
+  if (dir === 'watch') run.dryRun = false
+})
 
 const stateText = computed(() => ({
   idle: '未开始', scanning: '扫描中', syncing: '同步中',
@@ -149,9 +308,21 @@ const stateTag = computed(() => {
   return 'info'
 })
 
-const directionText = computed(() => ({
-  push: '本地 → 远端', pull: '远端 → 本地', both: '双向', watch: '实时双向',
-}[status.direction] || status.direction))
+const directionText = computed(() => directionOf(status.direction))
+
+function directionOf(d) {
+  return ({
+    push: '本地 → 远端', pull: '远端 → 本地', both: '双向', watch: '实时双向',
+  }[d] || d || '—')
+}
+
+function transportOf(kind) {
+  return ({
+    sftp: 'SFTP 子系统',
+    'sftp-exec': '直接 exec sftp-server（sshd 的 sftp 子系统没开）',
+    'ssh-exec': 'SSH 命令直连（远端没有 sftp 服务，和 Xftp 自动用 SCP 一个道理）',
+  }[kind] || kind)
+}
 
 const isWatch = computed(() => status.direction === 'watch' || status.state === 'watching' ||
   (status.state === 'stopped' && status.passes > 0))
@@ -175,6 +346,7 @@ function applyStatus(data) {
   Object.assign(status, data)
   status.log = data.log || []
   status.files = data.files || []
+  if (logVisible.value) nextTick(scrollLog)
 }
 
 async function loadStatus() {
@@ -190,6 +362,7 @@ async function loadStatus() {
       else if (status.state === 'canceled') ElMessage.info('已取消')
       else if (status.state === 'stopped') ElMessage.info('实时同步已停止')
       else if (status.state === 'error') ElMessage.error(status.error || '同步失败')
+      loadJobs() // 列表里的「上次」状态跟着更新
     }
   } catch (e) {
     // 轮询失败不打扰，下一轮再试
@@ -230,6 +403,7 @@ async function startSync() {
       url: 'api/sync/run',
       method: 'post',
       data: {
+        name: runName.value.trim(),
         host: run.host, direction: run.direction,
         localDir: run.localDir.trim(), remoteDir: run.remoteDir.trim(),
         ignore, delete: run.delete, force: run.force,
@@ -244,6 +418,8 @@ async function startSync() {
     }
     applyStatus(res.data)
     startWatch()
+    openLog()
+    loadJobs()
   } catch (e) {
     ElMessage.error('启动同步失败：' + (e.message || e))
   } finally {
@@ -269,7 +445,10 @@ async function stopSync() {
 
 onMounted(async () => {
   await loadHosts()
+  await loadJobs()
   await loadStatus()
+  // 有任务在跑就直接把日志弹窗打开，省得手点
+  if (status.running) openLog()
 })
 
 onUnmounted(stopWatch)
@@ -321,11 +500,56 @@ onUnmounted(stopWatch)
     <el-card shadow="never" style="margin-bottom: 14px">
       <template #header>
         <div class="head">
+          <span>常用任务</span>
+          <span class="actions">
+            <el-button size="small" :loading="jobsLoading" @click="loadJobs">刷新</el-button>
+          </span>
+        </div>
+      </template>
+
+      <el-table :data="jobs" v-loading="jobsLoading" style="width: 100%"
+                empty-text="还没有常用任务：在下面填好配置，起个名字点「保存任务」，以后点开始就能再跑">
+        <el-table-column prop="name" label="名称" width="160"></el-table-column>
+        <el-table-column prop="host" label="主机" width="130"></el-table-column>
+        <el-table-column label="方向" width="110">
+          <template #default="{ row }">{{ directionOf(row.direction) }}</template>
+        </el-table-column>
+        <el-table-column prop="localDir" label="本地目录" min-width="200" show-overflow-tooltip></el-table-column>
+        <el-table-column prop="remoteDir" label="远端目录" min-width="180" show-overflow-tooltip></el-table-column>
+        <el-table-column label="轮询" width="80">
+          <template #default="{ row }">
+            <span v-if="row.direction === 'watch'">{{ row.pollSec || 10 }} 秒</span>
+            <span v-else>—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="上次" width="170">
+          <template #default="{ row }">
+            <el-tag v-if="row.lastState" size="small" :type="jobStateTag(row.lastState)">
+              {{ jobStateText(row.lastState) }}
+            </el-tag>
+            <span class="tip" v-if="row.lastRunAt" style="margin-left: 6px">{{ row.lastRunAt }}</span>
+            <span v-if="!row.lastState" class="tip">还没跑过</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="190" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="success" :disabled="status.running" @click="startJob(row)">开始</el-button>
+            <el-button link type="primary" @click="useJob(row)">编辑</el-button>
+            <el-button link type="danger" @click="removeJob(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card shadow="never" style="margin-bottom: 14px">
+      <template #header>
+        <div class="head">
           <span>同步目录</span>
           <span class="actions">
             <el-button size="small" type="primary" :loading="starting" :disabled="status.running" @click="startSync">
               {{ run.direction === 'watch' ? '开始实时同步' : '开始同步' }}
             </el-button>
+            <el-button size="small" :disabled="status.running" @click="saveJob">保存任务</el-button>
             <el-button size="small" type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
               {{ status.direction === 'watch' ? '停止' : '取消' }}
             </el-button>
@@ -334,6 +558,11 @@ onUnmounted(stopWatch)
       </template>
 
       <el-form label-width="96px">
+        <el-form-item label="任务名">
+          <el-input v-model="runName" style="width: 320px"
+                    placeholder="起个名字，例如 app-docs；点「保存任务」存进上面的列表（可以存好多条）"></el-input>
+          <span class="tip" style="margin-left: 10px">同一个名字再保存就是改这条任务</span>
+        </el-form-item>
         <el-form-item label="远端主机">
           <el-select v-model="run.host" placeholder="选一台远端主机" style="width: 320px">
             <el-option v-for="h in hosts" :key="h.name" :label="`${h.name}（${h.host}）`" :value="h.name"></el-option>
@@ -396,6 +625,9 @@ onUnmounted(stopWatch)
           <span>进度</span>
           <span class="actions">
             <el-tag size="small" :type="stateTag">{{ stateText }}</el-tag>
+            <el-button size="small" style="margin-left: 10px" :disabled="!status.log.length" @click="openLog">
+              日志（{{ status.log.length }}）
+            </el-button>
           </span>
         </div>
       </template>
@@ -433,8 +665,18 @@ onUnmounted(stopWatch)
 
       <div class="tip error" v-if="status.error">{{ status.error }}</div>
 
-      <pre class="log" v-if="status.log.length">{{ status.log.join('\n') }}</pre>
+      <div class="tip" v-if="status.transport && status.transport !== 'sftp'">
+        传输方式：{{ transportOf(status.transport) }}
+      </div>
     </el-card>
+
+    <el-dialog v-model="logVisible" title="同步日志" fullscreen>
+      <pre ref="logBox" class="log log-full">{{ status.log.length ? status.log.join('\n') : '还没有日志' }}</pre>
+      <template #footer>
+        <el-button @click="copyLog" :disabled="!status.log.length">复制全部</el-button>
+        <el-button type="primary" @click="logVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="probeVisible" title="远端体检" width="640px">
       <div class="tip">
@@ -445,6 +687,13 @@ onUnmounted(stopWatch)
         <el-tag v-if="probe.fallback" size="small" type="warning" style="margin-left: 8px">
           子系统没开，走的是 exec sftp-server 兜底
         </el-tag>
+        <el-tag v-if="probe.transport === 'ssh-exec'" size="small" type="warning" style="margin-left: 8px">
+          没有 sftp 服务，同步会走 SSH 命令直连（不用改远端）
+        </el-tag>
+      </div>
+      <div class="tip" v-if="probe.transport">
+        传输方式：{{ transportOf(probe.transport) }}
+        <span v-if="probe.scp" style="margin-left: 12px">远端有 scp</span>
       </div>
       <div class="tip" v-if="probe.system">系统：{{ probe.system }}</div>
       <div class="tip" v-if="probe.servers.length">找到的 sftp-server：{{ probe.servers.join('，') }}</div>
@@ -518,5 +767,13 @@ onUnmounted(stopWatch)
   font-size: 12px;
   line-height: 1.6;
   white-space: pre-wrap;
+}
+.devenv-page .log-full {
+  margin: 0;
+  height: calc(100vh - 150px);
+  max-height: none;
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>

@@ -12,8 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/pkg/sftp"
 )
 
 // ErrCanceled 同步被 Options.Cancel 叫停。
@@ -52,6 +50,7 @@ type Result struct {
 	Deleted    []string      // 删掉的文件
 	Bytes      int64         // 传输的字节数
 	Elapsed    time.Duration // 耗时
+	Transport  string        // 走的路子：sftp / sftp-exec / ssh-exec
 }
 
 // Sync 把本地目录推到远端（rsync 式增量：大小 + 修改时间一致就跳过）。
@@ -71,7 +70,7 @@ func Sync(cfg Config, opt Options) (Result, error) {
 		return Result{}, err
 	}
 
-	client, sftpClient, err := Dial(cfg)
+	client, sftpClient, transport, err := DialFS(cfg)
 	if err != nil {
 		return Result{}, err
 	}
@@ -83,7 +82,7 @@ func Sync(cfg Config, opt Options) (Result, error) {
 		return Result{}, err
 	}
 
-	result := Result{Uploaded: make([]string, 0, len(localFiles))}
+	result := Result{Uploaded: make([]string, 0, len(localFiles)), Transport: transport}
 
 	// 1. 先把远端目录补齐（按层级从浅到深）
 	for dir := range localDirs {
@@ -239,7 +238,7 @@ func Pull(cfg Config, opt Options) (Result, error) {
 		return Result{}, err
 	}
 
-	client, sftpClient, err := Dial(cfg)
+	client, sftpClient, transport, err := DialFS(cfg)
 	if err != nil {
 		return Result{}, err
 	}
@@ -255,7 +254,7 @@ func Pull(cfg Config, opt Options) (Result, error) {
 		return Result{}, err
 	}
 
-	result := Result{Uploaded: make([]string, 0, len(remoteFiles))}
+	result := Result{Uploaded: make([]string, 0, len(remoteFiles)), Transport: transport}
 
 	for dir := range remoteDirs {
 		target := filepath.Join(localRoot, filepath.FromSlash(dir))
@@ -364,18 +363,18 @@ func SyncBoth(cfg Config, opt Options) (Result, error) {
 		return Result{}, err
 	}
 
-	client, sftpClient, err := Dial(cfg)
+	client, sftpClient, transport, err := DialFS(cfg)
 	if err != nil {
 		return Result{}, err
 	}
 	defer client.Close()
 	defer sftpClient.Close()
 
-	return syncBothOnce(localRoot, remoteRoot, sftpClient, opt)
+	return syncBothOnce(localRoot, remoteRoot, sftpClient, transport, opt)
 }
 
-// syncBothOnce 在已经连好的 SFTP 上跑一轮双向同步（实时同步会反复调用它）。
-func syncBothOnce(localRoot, remoteRoot string, sftpClient *sftp.Client, opt Options) (Result, error) {
+// syncBothOnce 在已经连好的远端连接上跑一轮双向同步（实时同步会反复调用它）。
+func syncBothOnce(localRoot, remoteRoot string, sftpClient remoteFS, transport string, opt Options) (Result, error) {
 	start := time.Now()
 
 	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
@@ -415,7 +414,7 @@ func syncBothOnce(localRoot, remoteRoot string, sftpClient *sftp.Client, opt Opt
 		info fs.FileInfo
 	}
 	todo := make([]job, 0, len(localFiles)+len(remoteFiles))
-	result := Result{Uploaded: make([]string, 0, len(localFiles)), Downloaded: make([]string, 0, 8)}
+	result := Result{Uploaded: make([]string, 0, len(localFiles)), Downloaded: make([]string, 0, 8), Transport: transport}
 	for rel, linfo := range localFiles {
 		rinfo, exists := remoteFiles[rel]
 		if !exists {
@@ -598,7 +597,7 @@ func scanLocal(root string, ignores []string, progress func(Progress)) (map[stri
 }
 
 // scanRemote 扫远端目录；目录不存在就当空目录。
-func scanRemote(client *sftp.Client, root string, ignores []string) (map[string]fs.FileInfo, map[string]bool, error) {
+func scanRemote(client remoteFS, root string, ignores []string) (map[string]fs.FileInfo, map[string]bool, error) {
 	files := make(map[string]fs.FileInfo, 64)
 	dirs := make(map[string]bool, 16)
 	if _, err := client.Stat(root); err != nil {
@@ -611,7 +610,7 @@ func scanRemote(client *sftp.Client, root string, ignores []string) (map[string]
 	return files, dirs, nil
 }
 
-func walk(client *sftp.Client, root, rel string, ignores []string, files map[string]fs.FileInfo, dirs map[string]bool) error {
+func walk(client remoteFS, root, rel string, ignores []string, files map[string]fs.FileInfo, dirs map[string]bool) error {
 	current := root
 	if rel != "" {
 		current = path.Join(root, rel)
@@ -663,7 +662,7 @@ func needTransfer(source, target fs.FileInfo, exists bool) bool {
 
 // uploadFile 先写 .part 再改名，传一半断掉不会留个坏文件；最后把远端 mtime 对齐本地，
 // 下次同步靠「大小 + 时间」就能判断要不要重传。
-func uploadFile(client *sftp.Client, localPath, remotePath string, mode fs.FileMode, modTime time.Time) error {
+func uploadFile(client remoteFS, localPath, remotePath string, mode fs.FileMode, modTime time.Time) error {
 	src, err := os.Open(localPath)
 	if err != nil {
 		return err
@@ -707,7 +706,7 @@ func uploadFile(client *sftp.Client, localPath, remotePath string, mode fs.FileM
 }
 
 // downloadFile 同样先写 .part 再改名。
-func downloadFile(client *sftp.Client, remotePath, localPath string, mode fs.FileMode) error {
+func downloadFile(client remoteFS, remotePath, localPath string, mode fs.FileMode) error {
 	src, err := client.Open(remotePath)
 	if err != nil {
 		return err

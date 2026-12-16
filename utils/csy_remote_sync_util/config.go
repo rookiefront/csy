@@ -17,7 +17,9 @@
 //
 // 注意：
 //   - 软链接不跟（避免跟着同步把远端目录搞乱）；
-//   - 远端要开 sftp 子系统（Linux 一般自带，Windows 装 OpenSSH Server 也自带）；
+//   - 优先走 sshd 的 sftp 子系统；子系统没开会自动直接 exec sftp-server；
+//     连 sftp-server 都没有时退回「SSH 命令直连」（cat / mv / rm），
+//     所以不需要改远端配置也能同步（和 Xftp 自动用 SCP 一个道理）；
 //   - 目标是 Windows 时 rename 不能覆盖，所以上传会先删目标文件再改名；
 //   - Delete 会删掉目标端多出来的文件，开之前先用 DryRun 看一眼要动哪些。
 package csy_remote_sync_util
@@ -106,6 +108,7 @@ const sftpFixHint = "在远端确认 sshd 开了 sftp 子系统：/etc/ssh/sshd_
 //
 // 优先走 sshd 的 sftp 子系统；子系统没配好但机器上装了 sftp-server 时，
 // 会自动退回「直接 exec sftp-server」的方式（很多服务器就是这条没配）。
+// 两者都不行时返回错误（同步引擎另有 DialFS，会再退一步走 SSH 命令直连）。
 func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
 	client, err := dialSSH(cfg)
 	if err != nil {
@@ -115,11 +118,44 @@ func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
 	if sftpErr == nil {
 		return client, sftpClient, nil
 	}
-	if fallback, fbErr := openSFTPViaExec(client); fbErr == nil {
+	fallback, fbErr := openSFTPViaExec(client)
+	if fbErr == nil {
 		return client, fallback, nil
 	}
 	_ = client.Close()
-	return nil, nil, fmt.Errorf("打开 SFTP 失败（远端要开 sftp 子系统）：%w（%s）", sftpErr, sftpFixHint)
+	return nil, nil, fmt.Errorf("打开 SFTP 失败：%w；另外直接 exec sftp-server 也没成功：%v（%s）",
+		sftpErr, fbErr, sftpFixHint)
+}
+
+// Transport 同步实际走的路子，日志 / 体检里显示用。
+const (
+	TransportSFTP     = "sftp"      // sshd 的 sftp 子系统
+	TransportSFTPExec = "sftp-exec" // 子系统没开，直接 exec sftp-server
+	TransportSSHExec  = "ssh-exec"  // 都没有，退回 SSH 命令直连（cat / mv / rm）
+)
+
+// DialFS 连远端并返回同步引擎要的文件操作：
+// SFTP 子系统 → exec sftp-server → SSH 命令直连，一路兜到底。
+func DialFS(cfg Config) (*ssh.Client, remoteFS, string, error) {
+	client, err := dialSSH(cfg)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	sftpClient, sftpErr := sftp.NewClient(client)
+	if sftpErr == nil {
+		return client, &sftpFS{c: sftpClient}, TransportSFTP, nil
+	}
+	fallback, fbErr := openSFTPViaExec(client)
+	if fbErr == nil {
+		return client, &sftpFS{c: fallback}, TransportSFTPExec, nil
+	}
+	// 最后一条路：SSH 命令直连。先确认远端能跑 sh（Windows 之类会失败）
+	if _, err := runRemoteErr(client, "sh -c 'echo ok'"); err == nil {
+		return client, &execFS{client: client}, TransportSSHExec, nil
+	}
+	_ = client.Close()
+	return nil, nil, "", fmt.Errorf("连上了 SSH，但 SFTP 打不开、sftp-server 没有、远端也跑不了 sh：%w（%s）",
+		sftpErr, sftpFixHint)
 }
 
 // dialSSH 只建 SSH 连接。
@@ -244,16 +280,18 @@ func openSFTPViaExec(client *ssh.Client) (*sftp.Client, error) {
 type ProbeResult struct {
 	SSH        bool     `json:"ssh"`
 	SFTP       bool     `json:"sftp"`
-	Fallback   bool     `json:"fallback"` // 子系统不可用，但直接 exec sftp-server 能用
+	Fallback   bool     `json:"fallback"`  // 子系统不可用，但直接 exec sftp-server 能用
+	Transport  string   `json:"transport"` // sftp / sftp-exec / ssh-exec（最终用哪条路同步）
 	System     string   `json:"system"`
 	Servers    []string `json:"servers"`       // 远端找到的 sftp-server
 	SSHDSubsys string   `json:"sshdSubsystem"` // sshd_config 里的 Subsystem 行
+	SCP        bool     `json:"scp"`           // 远端有没有 scp（Xftp 那种自动回退靠它）
 	Error      string   `json:"error"`         // 原始错误（SFTP 打不开时）
 	Hint       string   `json:"hint"`          // 给人看的修法
 }
 
-// Probe 连远端做一次体检：SSH / SFTP 能不能用、远端系统、有没有 sftp-server、
-// sshd 里的 Subsystem 配置。SFTP 打不开时把原因和修法一起返回。
+// Probe 连远端做一次体检：SSH / SFTP 能不能用、最终走哪条路、远端系统、
+// 有没有 sftp-server、sshd 里的 Subsystem 配置。
 func Probe(cfg Config) ProbeResult {
 	res := ProbeResult{}
 	client, err := dialSSH(cfg)
@@ -267,13 +305,19 @@ func Probe(cfg Config) ProbeResult {
 
 	if c, err := sftp.NewClient(client); err == nil {
 		res.SFTP = true
+		res.Transport = TransportSFTP
 		_ = c.Close()
 	} else {
 		res.Error = err.Error()
 		if fb, fbErr := openSFTPViaExec(client); fbErr == nil {
 			res.SFTP = true
+			res.Transport = TransportSFTPExec
 			res.Fallback = true
 			_ = fb.Close()
+		} else if _, shErr := runRemoteErr(client, "sh -c 'echo ok'"); shErr == nil {
+			// 子系统没有、sftp-server 也没有，但能跑 sh：同步会自动走 SSH 命令直连
+			res.Transport = TransportSSHExec
+			res.Hint = "这台远端没有 sftp 子系统也没有 sftp-server，同步会自动退回 SSH 命令直连（和 Xftp 自动用 SCP 一个道理），不用改远端配置；想更快可以装 openssh-sftp-server"
 		} else {
 			res.Hint = sftpFixHint
 		}
@@ -281,33 +325,46 @@ func Probe(cfg Config) ProbeResult {
 
 	res.System = strings.TrimSpace(runRemote(client, "uname -a 2>/dev/null || ver 2>/dev/null"))
 	servers := strings.TrimSpace(runRemote(client,
-		`sh -c 'for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server; do [ -x "$p" ] && echo "$p"; done; command -v sftp-server 2>/dev/null' 2>/dev/null`))
+		`sh -c 'for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server /usr/lib/ssh/sftp-server; do [ -x "$p" ] && echo "$p"; done; command -v sftp-server 2>/dev/null' 2>/dev/null`))
 	if servers != "" {
 		res.Servers = strings.Split(servers, "\n")
 	}
 	res.SSHDSubsys = strings.TrimSpace(runRemote(client,
 		`grep -i '^[[:space:]]*Subsystem' /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config 2>/dev/null`))
+	if out, err := runRemoteErr(client, "sh -c 'command -v scp'"); err == nil && strings.TrimSpace(out) != "" {
+		res.SCP = true
+	}
 	return res
 }
 
-// runRemote 在远端跑一条命令，最多等 6 秒（体检不能卡住页面）。
+// runRemote 在远端跑一条命令，最多等 10 秒（体检不能卡住页面）。
 func runRemote(client *ssh.Client, cmd string) string {
+	out, _ := runRemoteErr(client, cmd)
+	return out
+}
+
+// runRemoteErr 同上，但把错误也带回来。
+func runRemoteErr(client *ssh.Client, cmd string) (string, error) {
 	session, err := client.NewSession()
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer session.Close()
-	done := make(chan string, 1)
+	type ret struct {
+		out string
+		err error
+	}
+	done := make(chan ret, 1)
 	go func() {
-		out, _ := session.CombinedOutput(cmd)
-		done <- string(out)
+		out, err := session.CombinedOutput(cmd)
+		done <- ret{out: string(out), err: err}
 	}()
 	select {
-	case out := <-done:
-		return out
-	case <-time.After(6 * time.Second):
+	case r := <-done:
+		return r.out, r.err
+	case <-time.After(20 * time.Second):
 		_ = session.Close()
-		return ""
+		return "", fmt.Errorf("远端命令超时：%s", cmd)
 	}
 }
 

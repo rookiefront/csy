@@ -103,7 +103,7 @@ const status = reactive({
   running: false, state: 'idle', host: '', direction: 'push',
   localDir: '', remoteDir: '', dryRun: false,
   phase: '', path: '', index: 0, total: 0, bytes: 0, totalBytes: 0,
-  uploaded: 0, skipped: 0, deleted: 0, error: '', startedAt: '', finishedAt: '',
+  uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, error: '', startedAt: '', finishedAt: '',
   log: [], files: [],
 })
 let timer = null
@@ -120,6 +120,10 @@ const stateTag = computed(() => {
   if (status.running) return 'warning'
   return 'info'
 })
+
+const directionText = computed(() => ({
+  push: '本地 → 远端', pull: '远端 → 本地', both: '双向',
+}[status.direction] || status.direction))
 
 const percent = computed(() => (status.total > 0 ? Math.min(100, Math.round((status.index * 100) / status.total)) : 0))
 
@@ -180,7 +184,7 @@ async function startSync() {
     ElMessage.warning('本地目录和远端目录都要填')
     return
   }
-  if (run.delete && !run.dryRun) {
+  if (run.delete && !run.dryRun && run.direction !== 'both') {
     try {
       await ElMessageBox.confirm('勾了「删除目标端多出来的文件」，会真的删远端/本地文件，确定？', '小心', { type: 'warning' })
     } catch (e) {
@@ -305,6 +309,7 @@ onUnmounted(stopWatch)
           <el-radio-group v-model="run.direction">
             <el-radio-button label="push">本地 → 远端</el-radio-button>
             <el-radio-button label="pull">远端 → 本地</el-radio-button>
+            <el-radio-button label="both">双向（新的赢）</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item :label="run.direction === 'push' ? '本地目录' : '拉到目录'">
@@ -319,10 +324,16 @@ onUnmounted(stopWatch)
         </el-form-item>
         <el-form-item label="选项">
           <el-checkbox v-model="run.dryRun">DryRun（只统计，不动文件）</el-checkbox>
-          <el-checkbox v-model="run.force">强制重传（不比大小 / 时间）</el-checkbox>
-          <el-checkbox v-model="run.delete">删除目标端多出来的文件</el-checkbox>
+          <el-checkbox v-model="run.force" :disabled="run.direction === 'both'">强制重传（不比大小 / 时间）</el-checkbox>
+          <el-checkbox v-model="run.delete" :disabled="run.direction === 'both'">删除目标端多出来的文件</el-checkbox>
           <span style="margin-left: 16px">并发</span>
           <el-input-number v-model="run.concurrency" :min="1" :max="16" size="small" style="margin-left: 8px"></el-input-number>
+        </el-form-item>
+        <el-form-item v-if="run.direction === 'both'">
+          <span class="tip">
+            双向同步：两边各自缺的文件补到对面，同名文件比修改时间、新的覆盖旧的（时间一样但大小不同时以本地为准）。
+            不做删除——「一边删了」不会传到另一边；「强制重传 / 删除多余」在双向里不生效。
+          </span>
         </el-form-item>
         <el-form-item>
           <span class="tip">
@@ -346,7 +357,7 @@ onUnmounted(stopWatch)
       <div class="tip" v-if="status.startedAt">
         开始 {{ status.startedAt }}
         <span v-if="status.finishedAt">· 结束 {{ status.finishedAt }}</span>
-        <span v-if="status.host"> · {{ status.host }}（{{ status.direction === 'pull' ? '远端 → 本地' : '本地 → 远端' }}）</span>
+        <span v-if="status.host"> · {{ status.host }}（{{ directionText }}）</span>
         <span v-if="status.dryRun" style="color: #e6a23c"> · DryRun</span>
       </div>
       <div class="tip" v-if="status.localDir">{{ status.localDir }} → {{ status.remoteDir }}</div>
@@ -360,8 +371,9 @@ onUnmounted(stopWatch)
         <span v-if="status.path" class="mono" style="margin-left: 10px">{{ status.path }}</span>
       </div>
 
-      <div class="tip" v-if="status.state === 'done' || status.uploaded || status.skipped || status.deleted">
-        传了 <b>{{ status.uploaded }}</b> 个 · 跳过 <b>{{ status.skipped }}</b> 个 · 删除 <b>{{ status.deleted }}</b> 个
+      <div class="tip" v-if="status.state === 'done' || status.uploaded || status.downloaded || status.skipped || status.deleted">
+        上传 <b>{{ status.uploaded }}</b> 个 · 下载 <b>{{ status.downloaded }}</b> 个
+        · 跳过 <b>{{ status.skipped }}</b> 个 · 删除 <b>{{ status.deleted }}</b> 个
       </div>
 
       <div class="tip error" v-if="status.error">{{ status.error }}</div>

@@ -39,4 +39,5 @@ type Progress struct{ ... }
 type Result struct{ ... }
     func Pull(cfg Config, opt Options) (Result, error)
     func Sync(cfg Config, opt Options) (Result, error)
+    func SyncBoth(cfg Config, opt Options) (Result, error)
 ```

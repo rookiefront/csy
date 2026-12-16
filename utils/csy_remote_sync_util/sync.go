@@ -46,11 +46,12 @@ type Progress struct {
 
 // Result 一次同步的结果。
 type Result struct {
-	Uploaded []string      // 推上去的文件（拉取时是 Downloaded）
-	Skipped  int           // 内容没变、跳过的文件数
-	Deleted  []string      // 删掉的文件
-	Bytes    int64         // 传输的字节数
-	Elapsed  time.Duration // 耗时
+	Uploaded   []string      // 推上去的文件（拉取时是 Downloaded）
+	Downloaded []string      // 双向同步时从远端拉回来的文件
+	Skipped    int           // 内容没变、跳过的文件数
+	Deleted    []string      // 删掉的文件
+	Bytes      int64         // 传输的字节数
+	Elapsed    time.Duration // 耗时
 }
 
 // Sync 把本地目录推到远端（rsync 式增量：大小 + 修改时间一致就跳过）。
@@ -343,6 +344,202 @@ func Pull(cfg Config, opt Options) (Result, error) {
 
 	result.Elapsed = time.Since(start)
 	reportProgress(opt.Progress, Progress{Phase: "done", Index: len(result.Uploaded), Total: len(todo)})
+	return result, nil
+}
+
+// SyncBoth 双向同步：两边各缺的文件补到对面；同名文件比修改时间，新的覆盖旧的
+// （时间一样但大小不同时算冲突，以本地为准）。
+//
+// 注意：
+//   - Delete 在双向里没有意义（单边存在按「新增」处理，不是多余），会被忽略；
+//   - 没有同步状态库，所以「一边删了文件」不会传到另一边；
+//   - Force 也只对单向有效，双向总是按大小 + 时间判断。
+func SyncBoth(cfg Config, opt Options) (Result, error) {
+	start := time.Now()
+	localRoot, err := localRootDir(opt.LocalDir)
+	if err != nil {
+		return Result{}, err
+	}
+	remoteRoot, err := remoteRootDir(opt.RemoteDir)
+	if err != nil {
+		return Result{}, err
+	}
+
+	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
+	if err != nil {
+		return Result{}, err
+	}
+
+	client, sftpClient, err := Dial(cfg)
+	if err != nil {
+		return Result{}, err
+	}
+	defer client.Close()
+	defer sftpClient.Close()
+
+	remoteFiles, remoteDirs, err := scanRemote(sftpClient, remoteRoot, opt.Ignore)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// 1. 两边的目录都补齐
+	if !opt.DryRun {
+		for dir := range localDirs {
+			if remoteDirs[dir] {
+				continue
+			}
+			if err := sftpClient.MkdirAll(path.Join(remoteRoot, dir)); err != nil {
+				return Result{}, fmt.Errorf("远端建目录失败 %s：%w", path.Join(remoteRoot, dir), err)
+			}
+		}
+		for dir := range remoteDirs {
+			if localDirs[dir] {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Join(localRoot, filepath.FromSlash(dir)), 0o755); err != nil {
+				return Result{}, fmt.Errorf("本地建目录失败 %s：%w", dir, err)
+			}
+		}
+	}
+
+	// 2. 挑出要动的文件：缺的补、都有的比时间
+	type job struct {
+		rel  string
+		up   bool // true = 本地 → 远端
+		info fs.FileInfo
+	}
+	todo := make([]job, 0, len(localFiles)+len(remoteFiles))
+	result := Result{Uploaded: make([]string, 0, len(localFiles)), Downloaded: make([]string, 0, 8)}
+	for rel, linfo := range localFiles {
+		rinfo, exists := remoteFiles[rel]
+		if !exists {
+			todo = append(todo, job{rel: rel, up: true, info: linfo})
+			continue
+		}
+		if !needTransfer(linfo, rinfo, true) {
+			result.Skipped++
+			continue
+		}
+		switch {
+		case linfo.ModTime().After(rinfo.ModTime().Add(time.Second)):
+			todo = append(todo, job{rel: rel, up: true, info: linfo})
+		case rinfo.ModTime().After(linfo.ModTime().Add(time.Second)):
+			todo = append(todo, job{rel: rel, up: false, info: rinfo})
+		default:
+			// 时间差不多但大小不同：冲突，本地赢
+			todo = append(todo, job{rel: rel, up: true, info: linfo})
+		}
+	}
+	for rel, rinfo := range remoteFiles {
+		if _, exists := localFiles[rel]; exists {
+			continue
+		}
+		todo = append(todo, job{rel: rel, up: false, info: rinfo})
+	}
+	sort.Slice(todo, func(i, j int) bool { return todo[i].rel < todo[j].rel })
+	var totalBytes int64
+	for _, item := range todo {
+		totalBytes += item.info.Size()
+	}
+
+	// 3. 并行传（上传 / 下载混在一起，进度里用 phase 区分）
+	if len(todo) > 0 && !opt.DryRun {
+		concurrency := opt.Concurrency
+		if concurrency <= 0 {
+			concurrency = 4
+		}
+		var (
+			mu       sync.Mutex
+			wg       sync.WaitGroup
+			sem      = make(chan struct{}, concurrency)
+			firstErr error
+			sent     int64
+			done     int
+		)
+		for _, item := range todo {
+			item := item
+			if canceled(opt) {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if canceled(opt) {
+					return
+				}
+				var err error
+				phase := "upload"
+				if item.up {
+					err = uploadFile(sftpClient,
+						filepath.Join(localRoot, filepath.FromSlash(item.rel)),
+						path.Join(remoteRoot, item.rel), item.info.Mode(), item.info.ModTime())
+				} else {
+					phase = "download"
+					dst := filepath.Join(localRoot, filepath.FromSlash(item.rel))
+					_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+					err = downloadFile(sftpClient, path.Join(remoteRoot, item.rel), dst, item.info.Mode())
+					if err == nil {
+						if chtimesErr := os.Chtimes(dst, time.Now(), item.info.ModTime()); chtimesErr != nil {
+							// 时间戳设不上只影响下次判断，不算失败
+							_ = chtimesErr
+						}
+					}
+				}
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("%s %s 失败：%w", phase, item.rel, err)
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				if item.up {
+					result.Uploaded = append(result.Uploaded, item.rel)
+				} else {
+					result.Downloaded = append(result.Downloaded, item.rel)
+				}
+				result.Bytes += item.info.Size()
+				sent += item.info.Size()
+				done++
+				index, bytes := done, sent
+				mu.Unlock()
+				reportProgress(opt.Progress, Progress{
+					Phase: phase, Path: item.rel, Index: index, Total: len(todo),
+					Bytes: bytes, TotalBytes: totalBytes,
+				})
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			result.Elapsed = time.Since(start)
+			return result, firstErr
+		}
+		if canceled(opt) {
+			result.Elapsed = time.Since(start)
+			return result, ErrCanceled
+		}
+	} else {
+		for _, item := range todo {
+			if canceled(opt) {
+				result.Elapsed = time.Since(start)
+				return result, ErrCanceled
+			}
+			if item.up {
+				result.Uploaded = append(result.Uploaded, item.rel)
+			} else {
+				result.Downloaded = append(result.Downloaded, item.rel)
+			}
+			result.Bytes += item.info.Size()
+		}
+	}
+	sort.Strings(result.Uploaded)
+	sort.Strings(result.Downloaded)
+
+	result.Elapsed = time.Since(start)
+	reportProgress(opt.Progress, Progress{Phase: "done", Index: len(result.Uploaded) + len(result.Downloaded), Total: len(todo)})
 	return result, nil
 }
 

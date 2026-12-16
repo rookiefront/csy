@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -247,6 +248,77 @@ func TestCancel(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(remote, "a.txt")); err == nil {
 		t.Fatal("取消后远端不该有文件")
+	}
+}
+
+// 双向同步：两边缺的互补，同名按修改时间新的赢，再跑一次不动文件。
+func TestSyncBoth(t *testing.T) {
+	local := t.TempDir()
+	remote := t.TempDir()
+
+	// 只在本地 / 只在远端
+	writeTestFile(t, filepath.Join(local, "local-only.txt"), "from-local")
+	writeTestFile(t, filepath.Join(remote, "remote-only.txt"), "from-remote")
+	// 一样的内容
+	writeTestFile(t, filepath.Join(local, "same.txt"), "same")
+	writeTestFile(t, filepath.Join(remote, "same.txt"), "same")
+	// 同名不同版本：本地更新
+	writeTestFile(t, filepath.Join(local, "conflict.txt"), "local-new")
+	remoteConflict := filepath.Join(remote, "conflict.txt")
+	writeTestFile(t, remoteConflict, "remote-old")
+	// 同名不同版本：远端更新
+	localConflict := filepath.Join(local, "remote-wins.txt")
+	writeTestFile(t, localConflict, "local-old")
+	writeTestFile(t, filepath.Join(remote, "remote-wins.txt"), "remote-new")
+	if err := os.Chtimes(remoteConflict, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour)); err != nil {
+		t.Fatalf("改远端时间失败：%v", err)
+	}
+	// remote-wins 的本地那份要旧一点
+	earlier := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(localConflict, earlier, earlier); err != nil {
+		t.Fatalf("改本地时间失败：%v", err)
+	}
+
+	cfg, stop := startTestSFTP(t)
+	defer stop()
+
+	res, err := SyncBoth(cfg, Options{LocalDir: local, RemoteDir: remote})
+	if err != nil {
+		t.Fatalf("双向同步失败：%v", err)
+	}
+	if len(res.Uploaded) != 2 { // local-only, conflict
+		t.Fatalf("上传数不对：%+v", res.Uploaded)
+	}
+	if len(res.Downloaded) != 2 { // remote-only, remote-wins
+		t.Fatalf("下载数不对：%+v", res.Downloaded)
+	}
+	if res.Skipped != 1 { // same.txt
+		t.Fatalf("跳过数不对：%+v", res)
+	}
+
+	cases := []struct{ rel, want string }{
+		{"local-only.txt", "from-local"},
+		{"remote-only.txt", "from-remote"},
+		{"same.txt", "same"},
+		{"conflict.txt", "local-new"},
+		{"remote-wins.txt", "remote-new"},
+	}
+	for _, item := range cases {
+		if got := readTestFile(t, filepath.Join(local, item.rel)); got != item.want {
+			t.Fatalf("本地 %s = %q，期望 %q", item.rel, got, item.want)
+		}
+		if got := readTestFile(t, filepath.Join(remote, item.rel)); got != item.want {
+			t.Fatalf("远端 %s = %q，期望 %q", item.rel, got, item.want)
+		}
+	}
+
+	// 已收敛：再跑一次不该再传
+	res, err = SyncBoth(cfg, Options{LocalDir: local, RemoteDir: remote})
+	if err != nil {
+		t.Fatalf("二次双向同步失败：%v", err)
+	}
+	if len(res.Uploaded)+len(res.Downloaded) != 0 {
+		t.Fatalf("收敛后还在传：%+v", res)
 	}
 }
 

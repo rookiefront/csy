@@ -87,6 +87,12 @@ func TestSyncHostsAPI(t *testing.T) {
 		t.Fatalf("本地目录为空居然启动了: %v", out)
 	}
 
+	// 不认识的方向要报错
+	out = do(http.MethodPost, "/api/sync/run", `{"host":"vbox","direction":"sideways","localDir":"x","remoteDir":"/tmp"}`)
+	if out["code"].(float64) == 200 {
+		t.Fatalf("非法方向居然启动了: %v", out)
+	}
+
 	// 删除
 	out = do(http.MethodPost, "/api/sync/hosts/delete", `{"name":"vbox"}`)
 	if out["code"].(float64) != 200 {

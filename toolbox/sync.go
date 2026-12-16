@@ -109,6 +109,7 @@ type syncStatus struct {
 	Bytes      int64    `json:"bytes"`
 	TotalBytes int64    `json:"totalBytes"`
 	Uploaded   int      `json:"uploaded"`
+	Downloaded int      `json:"downloaded"`
 	Skipped    int      `json:"skipped"`
 	Deleted    int      `json:"deleted"`
 	Failed     string   `json:"error"`
@@ -173,8 +174,8 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 	if req.Direction == "" {
 		req.Direction = "push"
 	}
-	if req.Direction != "push" && req.Direction != "pull" {
-		return syncStatus{}, fmt.Errorf("方向只能是 push 或 pull")
+	if req.Direction != "push" && req.Direction != "pull" && req.Direction != "both" {
+		return syncStatus{}, fmt.Errorf("方向只能是 push、pull 或 both")
 	}
 	if req.Host == "" {
 		return syncStatus{}, fmt.Errorf("先选一台远端主机")
@@ -214,9 +215,12 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 	status := syncJob.status
 	syncJob.Unlock()
 
-	logSync("开始同步：%s → %s（%s）", req.LocalDir, req.RemoteDir, host.Name)
+	logSync("开始同步：%s → %s（%s，%s）", req.LocalDir, req.RemoteDir, host.Name, directionLabel(req.Direction))
 	if req.DryRun {
 		logSync("DryRun：只统计，不会真的改文件")
+	}
+	if req.Direction == "both" {
+		logSync("双向：两边缺的互补，同名按修改时间新的赢；「删除多余」和「强制重传」在双向里不生效")
 	}
 
 	go runSyncJob(req, host, stop)
@@ -272,9 +276,15 @@ func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
 		res csy_remote_sync_util.Result
 		err error
 	)
-	if req.Direction == "pull" {
+	switch req.Direction {
+	case "pull":
 		res, err = csy_remote_sync_util.Pull(host.config(), opt)
-	} else {
+	case "both":
+		// 双向不看 Delete / Force：单边存在按新增处理
+		opt.Delete = false
+		opt.Force = false
+		res, err = csy_remote_sync_util.SyncBoth(host.config(), opt)
+	default:
 		res, err = csy_remote_sync_util.Sync(host.config(), opt)
 	}
 
@@ -282,17 +292,32 @@ func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
 	updateSync(func(s *syncStatus) {
 		s.Running = false
 		s.FinishedAt = finished
-		s.Index = len(res.Uploaded)
+		s.Index = len(res.Uploaded) + len(res.Downloaded)
 		s.Bytes = res.Bytes
 		s.Uploaded = len(res.Uploaded)
+		s.Downloaded = len(res.Downloaded)
 		s.Skipped = res.Skipped
 		s.Deleted = len(res.Deleted)
+		if req.Direction == "pull" {
+			s.Downloaded = len(res.Uploaded)
+			s.Uploaded = 0
+		}
 		files := make([]string, 0, 100)
 		for _, name := range res.Uploaded {
 			if len(files) >= 100 {
 				break
 			}
-			files = append(files, name)
+			if req.Direction == "pull" {
+				files = append(files, "拉取 "+name)
+			} else {
+				files = append(files, "上传 "+name)
+			}
+		}
+		for _, name := range res.Downloaded {
+			if len(files) >= 100 {
+				break
+			}
+			files = append(files, "拉取 "+name)
 		}
 		for _, name := range res.Deleted {
 			if len(files) >= 100 {
@@ -317,12 +342,28 @@ func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
 	})
 	switch {
 	case err == nil:
-		logSync("完成：传了 %d 个，跳过 %d 个，删除 %d 个，共 %s，用时 %s",
-			len(res.Uploaded), res.Skipped, len(res.Deleted), humanBytes(res.Bytes), res.Elapsed)
+		upCount, downCount := len(res.Uploaded), len(res.Downloaded)
+		if req.Direction == "pull" {
+			upCount, downCount = 0, len(res.Uploaded)
+		}
+		logSync("完成：上传 %d 个，下载 %d 个，跳过 %d 个，删除 %d 个，共 %s，用时 %s",
+			upCount, downCount, res.Skipped, len(res.Deleted), humanBytes(res.Bytes), res.Elapsed)
 	case err == csy_remote_sync_util.ErrCanceled:
 		logSync("已取消（已经传完的不回滚）")
 	default:
 		logSync("失败：%v", err)
+	}
+}
+
+// directionLabel 页面上显示的方向文案。
+func directionLabel(direction string) string {
+	switch direction {
+	case "pull":
+		return "远端 → 本地"
+	case "both":
+		return "双向"
+	default:
+		return "本地 → 远端"
 	}
 }
 

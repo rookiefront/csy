@@ -5,6 +5,7 @@ package csy_remote_sync_util
 // 不需要在远端改任何配置。
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"io/fs"
@@ -316,15 +317,26 @@ func (e *execFS) scpUpload(localPath, remotePath string) error {
 		return fmt.Errorf("远端启动 scp 失败：%w", err)
 	}
 
+	// 出错时 scp 不是写 stderr，而是在协议流里回「1/2 + 一行原因」，
+	// 所以这里用带缓冲的 reader，把那一行也读出来，别只报一个空错误。
+	reader := bufio.NewReader(stdout)
 	ack := func() error {
-		var b [1]byte
-		if _, err := io.ReadFull(stdout, b[:]); err != nil {
+		b, err := reader.ReadByte()
+		if err != nil {
 			return fmt.Errorf("scp 没有响应：%w（%s）", err, strings.TrimSpace(errBuf.String()))
 		}
-		if b[0] != 0 {
-			return fmt.Errorf("scp 拒绝：%s", strings.TrimSpace(errBuf.String()))
+		if b == 0 {
+			return nil
 		}
-		return nil
+		msg, _ := reader.ReadString('\n')
+		text := strings.TrimSpace(msg)
+		if text == "" {
+			text = strings.TrimSpace(errBuf.String())
+		}
+		if text == "" {
+			text = fmt.Sprintf("scp 回了个错误码 %d", b)
+		}
+		return fmt.Errorf("scp 拒绝：%s", text)
 	}
 	if err := ack(); err != nil {
 		return err

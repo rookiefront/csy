@@ -111,6 +111,8 @@ type syncStatus struct {
 	Uploaded   int      `json:"uploaded"`
 	Downloaded int      `json:"downloaded"`
 	Skipped    int      `json:"skipped"`
+	Passes     int      `json:"passes"`   // 实时同步跑了几轮
+	LastPass   string   `json:"lastPass"` // 实时同步最近一轮完成时间
 	Deleted    int      `json:"deleted"`
 	Failed     string   `json:"error"`
 	StartedAt  string   `json:"startedAt"`
@@ -156,7 +158,7 @@ func logSync(format string, args ...any) {
 
 type syncRequest struct {
 	Host        string   `json:"host"`
-	Direction   string   `json:"direction"` // push（默认）/ pull
+	Direction   string   `json:"direction"` // push（默认）/ pull / both / watch
 	LocalDir    string   `json:"localDir"`
 	RemoteDir   string   `json:"remoteDir"`
 	Ignore      []string `json:"ignore"`
@@ -164,6 +166,7 @@ type syncRequest struct {
 	Force       bool     `json:"force"`
 	DryRun      bool     `json:"dryRun"`
 	Concurrency int      `json:"concurrency"`
+	PollSec     int      `json:"pollSec"` // 实时同步：多久扫一次远端（秒）
 }
 
 func startSyncRun(req syncRequest) (syncStatus, error) {
@@ -174,8 +177,8 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 	if req.Direction == "" {
 		req.Direction = "push"
 	}
-	if req.Direction != "push" && req.Direction != "pull" && req.Direction != "both" {
-		return syncStatus{}, fmt.Errorf("方向只能是 push、pull 或 both")
+	if req.Direction != "push" && req.Direction != "pull" && req.Direction != "both" && req.Direction != "watch" {
+		return syncStatus{}, fmt.Errorf("方向只能是 push、pull、both 或 watch")
 	}
 	if req.Host == "" {
 		return syncStatus{}, fmt.Errorf("先选一台远端主机")
@@ -212,11 +215,20 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 		Log:       []string{},
 		Files:     []string{},
 	}
+	if req.Direction == "watch" {
+		syncJob.status.State = "watching"
+		syncJob.status.Phase = "watch"
+	}
 	status := syncJob.status
 	syncJob.Unlock()
 
-	logSync("开始同步：%s → %s（%s，%s）", req.LocalDir, req.RemoteDir, host.Name, directionLabel(req.Direction))
-	if req.DryRun {
+	if req.Direction == "watch" {
+		logSync("开始实时同步：%s ↔ %s（%s）", req.LocalDir, req.RemoteDir, host.Name)
+		logSync("本地改动马上推，远端按 %d 秒轮询拉；一直跑到点「停止」", watchPollSec(req))
+	} else {
+		logSync("开始同步：%s → %s（%s，%s）", req.LocalDir, req.RemoteDir, host.Name, directionLabel(req.Direction))
+	}
+	if req.DryRun && req.Direction != "watch" {
 		logSync("DryRun：只统计，不会真的改文件")
 	}
 	if req.Direction == "both" {
@@ -228,6 +240,10 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 }
 
 func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
+	if req.Direction == "watch" {
+		runRealtimeJob(req, host, stop)
+		return
+	}
 	opt := csy_remote_sync_util.Options{
 		LocalDir:    req.LocalDir,
 		RemoteDir:   req.RemoteDir,
@@ -362,9 +378,134 @@ func directionLabel(direction string) string {
 		return "远端 → 本地"
 	case "both":
 		return "双向"
+	case "watch":
+		return "实时双向"
 	default:
 		return "本地 → 远端"
 	}
+}
+
+// runRealtimeJob 实时双向同步：本地改动马上推（fsnotify），远端按间隔轮询拉。
+// 一直跑到 stop 被关掉；出错只记日志，不退出。
+func runRealtimeJob(req syncRequest, host SyncHost, stop chan struct{}) {
+	poll := watchPollSec(req)
+	opt := csy_remote_sync_util.Options{
+		LocalDir:    req.LocalDir,
+		RemoteDir:   req.RemoteDir,
+		Ignore:      req.Ignore,
+		Concurrency: req.Concurrency,
+		Cancel: func() bool {
+			select {
+			case <-stop:
+				return true
+			default:
+				return false
+			}
+		},
+		Progress: func(p csy_remote_sync_util.Progress) {
+			updateSync(func(s *syncStatus) {
+				s.Phase = p.Phase
+				if p.Path != "" {
+					s.Path = p.Path
+				}
+				if p.Total > 0 {
+					s.Total = p.Total
+				}
+				if p.Index > 0 {
+					s.Index = p.Index
+				}
+				if p.TotalBytes > 0 {
+					s.TotalBytes = p.TotalBytes
+				}
+				if p.Bytes > 0 {
+					s.Bytes = p.Bytes
+				}
+			})
+		},
+	}
+
+	hooks := csy_remote_sync_util.RealtimeHooks{
+		OnPass: func(res csy_remote_sync_util.Result) {
+			now := time.Now().Format("15:04:05")
+			updateSync(func(s *syncStatus) {
+				s.Passes++
+				s.LastPass = now
+				s.Uploaded += len(res.Uploaded)
+				s.Downloaded += len(res.Downloaded)
+				s.Skipped += res.Skipped
+				s.Bytes += res.Bytes
+				s.Phase = "waiting"
+				s.Path = ""
+				s.Index = 0
+				s.Total = 0
+				s.TotalBytes = 0
+				s.Failed = ""
+				s.Files = appendSyncedFiles(s.Files, res.Uploaded, res.Downloaded)
+			})
+			if len(res.Uploaded)+len(res.Downloaded) > 0 {
+				logSync("这一轮：上传 %d，下载 %d，跳过 %d",
+					len(res.Uploaded), len(res.Downloaded), res.Skipped)
+			}
+		},
+		OnError: func(err error) {
+			updateSync(func(s *syncStatus) { s.Failed = err.Error() })
+			logSync("出错（会自动重试）：%v", err)
+		},
+		OnEvent: func(phase, message string) {
+			switch phase {
+			case "connect":
+				logSync("已连上远端，开始盯着本地改动")
+			case "retry":
+				if message != "" {
+					logSync("%s", message)
+				}
+			}
+		},
+	}
+
+	err := csy_remote_sync_util.Realtime(host.config(), opt,
+		csy_remote_sync_util.RealtimeOptions{Poll: time.Duration(poll) * time.Second}, hooks)
+
+	finished := time.Now().Format("2006-01-02 15:04:05")
+	updateSync(func(s *syncStatus) {
+		s.Running = false
+		s.FinishedAt = finished
+		s.Phase = "stopped"
+		s.Path = ""
+		if err != nil {
+			s.State = "error"
+			s.Failed = err.Error()
+		} else {
+			s.State = "stopped"
+		}
+	})
+	if err != nil {
+		logSync("实时同步结束：%v", err)
+	} else {
+		logSync("实时同步已停止")
+	}
+}
+
+// watchPollSec 实时同步的远端轮询间隔（秒），默认 10 秒。
+func watchPollSec(req syncRequest) int {
+	if req.PollSec < 2 {
+		return 10
+	}
+	return req.PollSec
+}
+
+// appendSyncedFiles 把这一轮的改动追加到「动过的文件」里，最多留最近 100 条。
+func appendSyncedFiles(files, uploaded, downloaded []string) []string {
+	for _, name := range uploaded {
+		files = append(files, "上传 "+name)
+	}
+	for _, name := range downloaded {
+		files = append(files, "拉取 "+name)
+	}
+	if len(files) > 100 {
+		files = files[len(files)-100:]
+	}
+	return files
 }
 
 func stopSyncRun() syncStatus {
@@ -484,6 +625,22 @@ func mountSyncAPI(g *gin.RouterGroup) {
 			return
 		}
 		c.SendJsonOk(gin.H{"deleted": true, "hosts": publicSyncHosts()})
+	}))
+
+	syncApi.POST("/probe", define_api.WrapHandler(func(c *define_api.BasicContext) {
+		var req struct {
+			Host string `json:"host"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.SendJsonErr("请求 JSON 解析失败: " + err.Error())
+			return
+		}
+		host, ok := findSyncHost(req.Host)
+		if !ok {
+			c.SendJsonErr("没有找到名为 " + req.Host + " 的远端主机")
+			return
+		}
+		c.SendJsonOk(csy_remote_sync_util.Probe(host.config()))
 	}))
 
 	syncApi.POST("/run", define_api.WrapHandler(func(c *define_api.BasicContext) {

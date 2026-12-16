@@ -355,17 +355,11 @@ func Pull(cfg Config, opt Options) (Result, error) {
 //   - 没有同步状态库，所以「一边删了文件」不会传到另一边；
 //   - Force 也只对单向有效，双向总是按大小 + 时间判断。
 func SyncBoth(cfg Config, opt Options) (Result, error) {
-	start := time.Now()
 	localRoot, err := localRootDir(opt.LocalDir)
 	if err != nil {
 		return Result{}, err
 	}
 	remoteRoot, err := remoteRootDir(opt.RemoteDir)
-	if err != nil {
-		return Result{}, err
-	}
-
-	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
 	if err != nil {
 		return Result{}, err
 	}
@@ -376,6 +370,18 @@ func SyncBoth(cfg Config, opt Options) (Result, error) {
 	}
 	defer client.Close()
 	defer sftpClient.Close()
+
+	return syncBothOnce(localRoot, remoteRoot, sftpClient, opt)
+}
+
+// syncBothOnce 在已经连好的 SFTP 上跑一轮双向同步（实时同步会反复调用它）。
+func syncBothOnce(localRoot, remoteRoot string, sftpClient *sftp.Client, opt Options) (Result, error) {
+	start := time.Now()
+
+	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
+	if err != nil {
+		return Result{}, err
+	}
 
 	remoteFiles, remoteDirs, err := scanRemote(sftpClient, remoteRoot, opt.Ignore)
 	if err != nil {

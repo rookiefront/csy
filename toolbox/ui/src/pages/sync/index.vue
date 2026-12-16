@@ -70,6 +70,31 @@ async function saveHost() {
   }
 }
 
+const probeVisible = ref(false)
+const probing = ref('')
+const probe = reactive({
+  ssh: false, sftp: false, fallback: false, system: '',
+  servers: [], sshdSubsystem: '', error: '', hint: '',
+})
+
+async function probeHost(row) {
+  probing.value = row.name
+  try {
+    const res = await request({ url: 'api/sync/probe', method: 'post', data: { host: row.name } })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '检测失败')
+      return
+    }
+    Object.assign(probe, res.data)
+    probe.servers = res.data?.servers || []
+    probeVisible.value = true
+  } catch (e) {
+    ElMessage.error('检测失败：' + (e.message || e))
+  } finally {
+    probing.value = ''
+  }
+}
+
 async function removeHost(row) {
   try {
     await ElMessageBox.confirm(`删除远端主机 ${row.name}？`, '删除', { type: 'warning' })
@@ -94,7 +119,7 @@ async function removeHost(row) {
 const run = reactive({
   host: '', direction: 'push', localDir: '', remoteDir: '',
   ignore: '*.log\ntmp/**\nnode_modules\n.git',
-  delete: false, force: false, dryRun: true, concurrency: 4,
+  delete: false, force: false, dryRun: true, concurrency: 4, pollSec: 10,
 })
 const starting = ref(false)
 const stopping = ref(false)
@@ -103,27 +128,33 @@ const status = reactive({
   running: false, state: 'idle', host: '', direction: 'push',
   localDir: '', remoteDir: '', dryRun: false,
   phase: '', path: '', index: 0, total: 0, bytes: 0, totalBytes: 0,
-  uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, error: '', startedAt: '', finishedAt: '',
+  uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, passes: 0, lastPass: '',
+  error: '', startedAt: '', finishedAt: '',
   log: [], files: [],
 })
 let timer = null
 
 const stateText = computed(() => ({
   idle: '未开始', scanning: '扫描中', syncing: '同步中',
-  deleting: '删除中', done: '完成', canceled: '已取消', error: '失败',
+  deleting: '删除中', done: '完成', canceled: '已取消', stopped: '已停止',
+  watching: '实时同步中', error: '失败',
 }[status.state] || status.state))
 
 const stateTag = computed(() => {
   if (status.state === 'done') return 'success'
+  if (status.state === 'watching') return 'success'
   if (status.state === 'error') return 'danger'
-  if (status.state === 'canceled') return 'info'
+  if (status.state === 'canceled' || status.state === 'stopped') return 'info'
   if (status.running) return 'warning'
   return 'info'
 })
 
 const directionText = computed(() => ({
-  push: '本地 → 远端', pull: '远端 → 本地', both: '双向',
+  push: '本地 → 远端', pull: '远端 → 本地', both: '双向', watch: '实时双向',
 }[status.direction] || status.direction))
+
+const isWatch = computed(() => status.direction === 'watch' || status.state === 'watching' ||
+  (status.state === 'stopped' && status.passes > 0))
 
 const percent = computed(() => (status.total > 0 ? Math.min(100, Math.round((status.index * 100) / status.total)) : 0))
 
@@ -157,6 +188,7 @@ async function loadStatus() {
     if (wasRunning && !status.running) {
       if (status.state === 'done') ElMessage.success('同步完成')
       else if (status.state === 'canceled') ElMessage.info('已取消')
+      else if (status.state === 'stopped') ElMessage.info('实时同步已停止')
       else if (status.state === 'error') ElMessage.error(status.error || '同步失败')
     }
   } catch (e) {
@@ -200,8 +232,10 @@ async function startSync() {
       data: {
         host: run.host, direction: run.direction,
         localDir: run.localDir.trim(), remoteDir: run.remoteDir.trim(),
-        ignore, delete: run.delete, force: run.force, dryRun: run.dryRun,
+        ignore, delete: run.delete, force: run.force,
+        dryRun: run.direction === 'watch' ? false : run.dryRun,
         concurrency: Number(run.concurrency) || 4,
+        pollSec: Number(run.pollSec) || 10,
       },
     })
     if (res.code !== 200) {
@@ -274,8 +308,9 @@ onUnmounted(stopWatch)
           </template>
         </el-table-column>
         <el-table-column prop="remark" label="备注" min-width="160" show-overflow-tooltip></el-table-column>
-        <el-table-column label="操作" width="140" fixed="right">
+        <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
+            <el-button link type="success" :loading="probing === row.name" @click="probeHost(row)">检测</el-button>
             <el-button link type="primary" @click="openDialog(row)">编辑</el-button>
             <el-button link type="danger" @click="removeHost(row)">删除</el-button>
           </template>
@@ -289,10 +324,10 @@ onUnmounted(stopWatch)
           <span>同步目录</span>
           <span class="actions">
             <el-button size="small" type="primary" :loading="starting" :disabled="status.running" @click="startSync">
-              开始同步
+              {{ run.direction === 'watch' ? '开始实时同步' : '开始同步' }}
             </el-button>
             <el-button size="small" type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
-              取消
+              {{ status.direction === 'watch' ? '停止' : '取消' }}
             </el-button>
           </span>
         </div>
@@ -309,7 +344,8 @@ onUnmounted(stopWatch)
           <el-radio-group v-model="run.direction">
             <el-radio-button label="push">本地 → 远端</el-radio-button>
             <el-radio-button label="pull">远端 → 本地</el-radio-button>
-            <el-radio-button label="both">双向（新的赢）</el-radio-button>
+            <el-radio-button label="both">双向（一次）</el-radio-button>
+            <el-radio-button label="watch">实时双向</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item :label="run.direction === 'push' ? '本地目录' : '拉到目录'">
@@ -323,11 +359,21 @@ onUnmounted(stopWatch)
                     placeholder="一行一个：*.log（按文件名）、tmp/**（按相对路径）、build/（只匹配目录），# 开头是注释"></el-input>
         </el-form-item>
         <el-form-item label="选项">
-          <el-checkbox v-model="run.dryRun">DryRun（只统计，不动文件）</el-checkbox>
-          <el-checkbox v-model="run.force" :disabled="run.direction === 'both'">强制重传（不比大小 / 时间）</el-checkbox>
-          <el-checkbox v-model="run.delete" :disabled="run.direction === 'both'">删除目标端多出来的文件</el-checkbox>
+          <el-checkbox v-model="run.dryRun" :disabled="run.direction === 'watch'">DryRun（只统计，不动文件）</el-checkbox>
+          <el-checkbox v-model="run.force" :disabled="run.direction === 'both' || run.direction === 'watch'">强制重传（不比大小 / 时间）</el-checkbox>
+          <el-checkbox v-model="run.delete" :disabled="run.direction === 'both' || run.direction === 'watch'">删除目标端多出来的文件</el-checkbox>
           <span style="margin-left: 16px">并发</span>
           <el-input-number v-model="run.concurrency" :min="1" :max="16" size="small" style="margin-left: 8px"></el-input-number>
+          <span v-if="run.direction === 'watch'" style="margin-left: 16px">远端轮询间隔（秒）</span>
+          <el-input-number v-if="run.direction === 'watch'" v-model="run.pollSec" :min="2" :max="300" size="small"
+                           style="margin-left: 8px"></el-input-number>
+        </el-form-item>
+        <el-form-item v-if="run.direction === 'watch'">
+          <span class="tip">
+            实时双向：本地文件一改就推（fsnotify 监听，改动合并 0.8 秒），远端按轮询间隔扫一遍把新文件拉回来。
+            会一直跑，直到点右上角「停止」；断线自动重连。「DryRun / 强制重传 / 删除多余」在实时模式下不生效，
+            一边删了文件不会传到另一边。
+          </span>
         </el-form-item>
         <el-form-item v-if="run.direction === 'both'">
           <span class="tip">
@@ -362,7 +408,9 @@ onUnmounted(stopWatch)
       </div>
       <div class="tip" v-if="status.localDir">{{ status.localDir }} → {{ status.remoteDir }}</div>
 
-      <el-progress v-if="status.running || status.state === 'done'" :percentage="percent" :stroke-width="14"
+      <el-progress v-if="status.running && (!isWatch || status.phase === 'upload' || status.phase === 'download' || status.phase === 'scan')"
+                   :percentage="percent" :stroke-width="14" style="margin-top: 12px"></el-progress>
+      <el-progress v-if="!status.running && status.state === 'done'" :percentage="percent" :stroke-width="14"
                    style="margin-top: 12px"></el-progress>
 
       <div class="tip" v-if="status.total > 0" style="margin-top: 6px">
@@ -371,7 +419,14 @@ onUnmounted(stopWatch)
         <span v-if="status.path" class="mono" style="margin-left: 10px">{{ status.path }}</span>
       </div>
 
-      <div class="tip" v-if="status.state === 'done' || status.uploaded || status.downloaded || status.skipped || status.deleted">
+      <div class="tip" v-if="isWatch">
+        已跑 <b>{{ status.passes }}</b> 轮
+        <span v-if="status.lastPass"> · 最近一轮 {{ status.lastPass }}</span>
+        <span> · 累计上传 <b>{{ status.uploaded }}</b> · 下载 <b>{{ status.downloaded }}</b> · 跳过 <b>{{ status.skipped }}</b></span>
+        <span v-if="status.running" style="color: #67c23a"> · 正在盯着改动</span>
+      </div>
+
+      <div class="tip" v-else-if="status.state === 'done' || status.uploaded || status.downloaded || status.skipped || status.deleted">
         上传 <b>{{ status.uploaded }}</b> 个 · 下载 <b>{{ status.downloaded }}</b> 个
         · 跳过 <b>{{ status.skipped }}</b> 个 · 删除 <b>{{ status.deleted }}</b> 个
       </div>
@@ -380,6 +435,27 @@ onUnmounted(stopWatch)
 
       <pre class="log" v-if="status.log.length">{{ status.log.join('\n') }}</pre>
     </el-card>
+
+    <el-dialog v-model="probeVisible" title="远端体检" width="640px">
+      <div class="tip">
+        SSH：
+        <el-tag size="small" :type="probe.ssh ? 'success' : 'danger'">{{ probe.ssh ? '通' : '不通' }}</el-tag>
+        <span style="margin-left: 16px">SFTP：</span>
+        <el-tag size="small" :type="probe.sftp ? 'success' : 'danger'">{{ probe.sftp ? '可用' : '不可用' }}</el-tag>
+        <el-tag v-if="probe.fallback" size="small" type="warning" style="margin-left: 8px">
+          子系统没开，走的是 exec sftp-server 兜底
+        </el-tag>
+      </div>
+      <div class="tip" v-if="probe.system">系统：{{ probe.system }}</div>
+      <div class="tip" v-if="probe.servers.length">找到的 sftp-server：{{ probe.servers.join('，') }}</div>
+      <div class="tip" v-if="probe.sshdSubsystem">sshd 配置：{{ probe.sshdSubsystem }}</div>
+      <div class="tip error" v-if="probe.error">原始错误：{{ probe.error }}</div>
+      <el-alert v-if="probe.hint" type="warning" :closable="false" show-icon :title="probe.hint"
+                style="margin-top: 12px"></el-alert>
+      <template #footer>
+        <el-button @click="probeVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="dialog" :title="editing ? '编辑远端主机' : '新增远端主机'" width="600px">
       <el-form label-width="104px">

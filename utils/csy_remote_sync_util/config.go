@@ -24,6 +24,7 @@ package csy_remote_sync_util
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -95,11 +96,37 @@ func FindConfig(list []Config, name string) (Config, error) {
 	return Config{}, fmt.Errorf("没有找到名为 %s 的远端配置", name)
 }
 
+// sftpFixHint 打开 SFTP 失败时给的操作提示。
+const sftpFixHint = "在远端确认 sshd 开了 sftp 子系统：/etc/ssh/sshd_config 里要有 " +
+	"`Subsystem sftp internal-sftp`（或指向 /usr/lib/openssh/sftp-server），改完重启 sshd；" +
+	"没装的话 Debian/Ubuntu 装 openssh-sftp-server、Alpine 装 openssh-sftp-server、" +
+	"Windows 装 OpenSSH Server 并启动 sshd 服务"
+
 // Dial 连远端，返回 SSH 和 SFTP 客户端（调用方负责 Close）。
+//
+// 优先走 sshd 的 sftp 子系统；子系统没配好但机器上装了 sftp-server 时，
+// 会自动退回「直接 exec sftp-server」的方式（很多服务器就是这条没配）。
 func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
+	client, err := dialSSH(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	sftpClient, sftpErr := sftp.NewClient(client)
+	if sftpErr == nil {
+		return client, sftpClient, nil
+	}
+	if fallback, fbErr := openSFTPViaExec(client); fbErr == nil {
+		return client, fallback, nil
+	}
+	_ = client.Close()
+	return nil, nil, fmt.Errorf("打开 SFTP 失败（远端要开 sftp 子系统）：%w（%s）", sftpErr, sftpFixHint)
+}
+
+// dialSSH 只建 SSH 连接。
+func dialSSH(cfg Config) (*ssh.Client, error) {
 	host := strings.TrimSpace(cfg.Host)
 	if host == "" {
-		return nil, nil, fmt.Errorf("远端 host 必填")
+		return nil, fmt.Errorf("远端 host 必填")
 	}
 	port := cfg.Port
 	if port <= 0 {
@@ -117,7 +144,7 @@ func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
 
 	auth, err := authMethods(cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	clientConfig := &ssh.ClientConfig{
 		User: user,
@@ -129,7 +156,7 @@ func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
 	if path := strings.TrimSpace(cfg.KnownHosts); path != "" {
 		callback, err := fixedHostKeyCallback(path)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		clientConfig.HostKeyCallback = callback
 	}
@@ -137,14 +164,151 @@ func Dial(cfg Config) (*ssh.Client, *sftp.Client, error) {
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	client, err := ssh.Dial("tcp", address, clientConfig)
 	if err != nil {
-		return nil, nil, fmt.Errorf("SSH 连接 %s 失败：%w", address, err)
+		return nil, fmt.Errorf("SSH 连接 %s 失败：%w", address, err)
 	}
-	sftpClient, err := sftp.NewClient(client)
+	return client, nil
+}
+
+// sftpServerPaths 子系统不可用时按顺序试着直接启动这些 sftp-server。
+var sftpServerPaths = []string{
+	"sftp-server", // PATH 里有就直接用
+	"/usr/lib/openssh/sftp-server",
+	"/usr/libexec/openssh/sftp-server",
+	"/usr/libexec/sftp-server",
+	"/usr/lib/sftp-server",
+	"/usr/local/libexec/sftp-server",
+	"/opt/homebrew/opt/openssh/libexec/sftp-server",
+	`C:\Windows\System32\OpenSSH\sftp-server.exe`,
+}
+
+// openSFTPViaExec 不走 subsystem，直接 exec sftp-server，再用管道接成 SFTP 客户端。
+func openSFTPViaExec(client *ssh.Client) (*sftp.Client, error) {
+	var lastErr error
+	for _, path := range sftpServerPaths {
+		session, err := client.NewSession()
+		if err != nil {
+			return nil, err
+		}
+		session.Stderr = io.Discard
+		stdin, err := session.StdinPipe()
+		if err != nil {
+			_ = session.Close()
+			lastErr = err
+			continue
+		}
+		stdout, err := session.StdoutPipe()
+		if err != nil {
+			_ = session.Close()
+			lastErr = err
+			continue
+		}
+		if err := session.Start(path); err != nil {
+			_ = session.Close()
+			lastErr = err
+			continue
+		}
+		type opened struct {
+			client *sftp.Client
+			err    error
+		}
+		done := make(chan opened, 1)
+		go func() {
+			c, err := sftp.NewClientPipe(stdout, stdin)
+			done <- opened{client: c, err: err}
+		}()
+		select {
+		case got := <-done:
+			if got.err != nil {
+				_ = session.Close()
+				lastErr = got.err
+				continue
+			}
+			// 远端 sftp-server 退出后把 session 收掉
+			go func() {
+				_ = session.Wait()
+				_ = session.Close()
+			}()
+			return got.client, nil
+		case <-time.After(5 * time.Second):
+			_ = session.Close()
+			lastErr = fmt.Errorf("%s 启动后没有响应（超时）", path)
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("没找到可用的 sftp-server")
+	}
+	return nil, lastErr
+}
+
+// ProbeResult 远端体检结果（页面上的「检测」按钮用）。
+type ProbeResult struct {
+	SSH        bool     `json:"ssh"`
+	SFTP       bool     `json:"sftp"`
+	Fallback   bool     `json:"fallback"` // 子系统不可用，但直接 exec sftp-server 能用
+	System     string   `json:"system"`
+	Servers    []string `json:"servers"`       // 远端找到的 sftp-server
+	SSHDSubsys string   `json:"sshdSubsystem"` // sshd_config 里的 Subsystem 行
+	Error      string   `json:"error"`         // 原始错误（SFTP 打不开时）
+	Hint       string   `json:"hint"`          // 给人看的修法
+}
+
+// Probe 连远端做一次体检：SSH / SFTP 能不能用、远端系统、有没有 sftp-server、
+// sshd 里的 Subsystem 配置。SFTP 打不开时把原因和修法一起返回。
+func Probe(cfg Config) ProbeResult {
+	res := ProbeResult{}
+	client, err := dialSSH(cfg)
 	if err != nil {
-		_ = client.Close()
-		return nil, nil, fmt.Errorf("打开 SFTP 失败（远端要开 sftp 子系统）：%w", err)
+		res.Error = err.Error()
+		res.Hint = "SSH 都连不上：先确认地址 / 端口 / 账号密码或私钥，以及远端 sshd 在跑"
+		return res
 	}
-	return client, sftpClient, nil
+	defer client.Close()
+	res.SSH = true
+
+	if c, err := sftp.NewClient(client); err == nil {
+		res.SFTP = true
+		_ = c.Close()
+	} else {
+		res.Error = err.Error()
+		if fb, fbErr := openSFTPViaExec(client); fbErr == nil {
+			res.SFTP = true
+			res.Fallback = true
+			_ = fb.Close()
+		} else {
+			res.Hint = sftpFixHint
+		}
+	}
+
+	res.System = strings.TrimSpace(runRemote(client, "uname -a 2>/dev/null || ver 2>/dev/null"))
+	servers := strings.TrimSpace(runRemote(client,
+		`sh -c 'for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server; do [ -x "$p" ] && echo "$p"; done; command -v sftp-server 2>/dev/null' 2>/dev/null`))
+	if servers != "" {
+		res.Servers = strings.Split(servers, "\n")
+	}
+	res.SSHDSubsys = strings.TrimSpace(runRemote(client,
+		`grep -i '^[[:space:]]*Subsystem' /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config 2>/dev/null`))
+	return res
+}
+
+// runRemote 在远端跑一条命令，最多等 6 秒（体检不能卡住页面）。
+func runRemote(client *ssh.Client, cmd string) string {
+	session, err := client.NewSession()
+	if err != nil {
+		return ""
+	}
+	defer session.Close()
+	done := make(chan string, 1)
+	go func() {
+		out, _ := session.CombinedOutput(cmd)
+		done <- string(out)
+	}()
+	select {
+	case out := <-done:
+		return out
+	case <-time.After(6 * time.Second):
+		_ = session.Close()
+		return ""
+	}
 }
 
 // authMethods 私钥优先，其次密码（再补一个 keyboard-interactive，兼容要 PAM 的机器）。

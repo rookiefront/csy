@@ -376,3 +376,80 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("文件不存在应该报错：%v", err)
 	}
 }
+
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("等待超时：%s", what)
+}
+
+// 实时同步：本地改动自动推、远端改动轮询拉，停止后 Realtime 返回。
+func TestRealtime(t *testing.T) {
+	local := t.TempDir()
+	remote := t.TempDir()
+	writeTestFile(t, filepath.Join(local, "seed.txt"), "seed")
+
+	cfg, stopServer := startTestSFTP(t)
+	defer stopServer()
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	passes := make(chan Result, 64)
+	go func() {
+		done <- Realtime(cfg, Options{
+			LocalDir:  local,
+			RemoteDir: remote,
+			Cancel: func() bool {
+				select {
+				case <-stop:
+					return true
+				default:
+					return false
+				}
+			},
+		}, RealtimeOptions{Debounce: 200 * time.Millisecond, Poll: 300 * time.Millisecond}, RealtimeHooks{
+			OnPass: func(res Result) {
+				select {
+				case passes <- res:
+				default:
+				}
+			},
+		})
+	}()
+
+	// 首轮：现有文件先补齐
+	waitFor(t, 5*time.Second, "首轮把 seed.txt 推上去", func() bool {
+		_, err := os.Stat(filepath.Join(remote, "seed.txt"))
+		return err == nil
+	})
+
+	// 本地新建文件 → 自动推
+	writeTestFile(t, filepath.Join(local, "new.txt"), "new")
+	waitFor(t, 5*time.Second, "本地新文件自动推上去", func() bool {
+		_, err := os.Stat(filepath.Join(remote, "new.txt"))
+		return err == nil
+	})
+
+	// 远端新建文件 → 轮询拉回来
+	writeTestFile(t, filepath.Join(remote, "from-remote.txt"), "remote")
+	waitFor(t, 5*time.Second, "远端新文件被拉回来", func() bool {
+		_, err := os.Stat(filepath.Join(local, "from-remote.txt"))
+		return err == nil
+	})
+
+	close(stop)
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, ErrCanceled) {
+			t.Fatalf("Realtime 退出错误：%v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("关闭后 Realtime 没退出")
+	}
+}

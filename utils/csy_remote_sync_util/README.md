@@ -31,11 +31,16 @@ Package csy_remote_sync_util 用 SSH / SFTP 把目录同步到远端机器（或
 
 var ErrCanceled = errors.New("同步已取消")
 func Dial(cfg Config) (*ssh.Client, *sftp.Client, error)
+func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) error
 type Config struct{ ... }
     func FindConfig(list []Config, name string) (Config, error)
     func LoadConfig(path string) ([]Config, error)
 type Options struct{ ... }
+type ProbeResult struct{ ... }
+    func Probe(cfg Config) ProbeResult
 type Progress struct{ ... }
+type RealtimeHooks struct{ ... }
+type RealtimeOptions struct{ ... }
 type Result struct{ ... }
     func Pull(cfg Config, opt Options) (Result, error)
     func Sync(cfg Config, opt Options) (Result, error)

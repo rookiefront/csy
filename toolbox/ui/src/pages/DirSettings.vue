@@ -24,8 +24,8 @@ async function save() {
       const prev = (item.value || '').trim()
       if (next === prev) continue
       const res = next === ''
-        ? await request({ url: '/api/toolbox/env/delete', method: 'post', data: { name: item.key } })
-        : await request({ url: '/api/toolbox/env/save', method: 'post', data: { name: item.key, value: next, description: '开发环境目录设置' } })
+        ? await request({ url: 'api/env/delete', method: 'post', data: { name: item.key } })
+        : await request({ url: 'api/env/save', method: 'post', data: { name: item.key, value: next, description: '开发环境目录设置' } })
       if (res.code !== 200) {
         ElMessage.error(`${item.label} 保存失败：${res.msg || ''}`)
         return
@@ -43,7 +43,7 @@ async function save() {
 async function reset(item) {
   form[item.key] = ''
   try {
-    const res = await request({ url: '/api/toolbox/env/delete', method: 'post', data: { name: item.key } })
+    const res = await request({ url: 'api/env/delete', method: 'post', data: { name: item.key } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '恢复默认失败')
       return

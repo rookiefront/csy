@@ -17,7 +17,7 @@ const globalLoading = ref(false)
 
 async function loadGlobal() {
   try {
-    const res = await request({ url: '/api/toolbox/proxy/global' })
+    const res = await request({ url: 'api/proxy/global' })
     if (res.code !== 200) return
     Object.assign(globalStatus, res.data?.status || {})
     globalProxyId.value = res.data?.proxyId || ''
@@ -38,7 +38,7 @@ async function applyGlobal(row) {
   }
   globalLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/proxy/global', method: 'post', data: { id: row.id } })
+    const res = await request({ url: 'api/proxy/global', method: 'post', data: { id: row.id } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '设置失败')
       return
@@ -55,7 +55,7 @@ async function applyGlobal(row) {
 async function disableGlobal() {
   globalLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/proxy/global/disable', method: 'post', data: {} })
+    const res = await request({ url: 'api/proxy/global/disable', method: 'post', data: {} })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '关闭失败')
       return
@@ -72,7 +72,7 @@ async function disableGlobal() {
 async function load() {
   loading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/proxy/list' })
+    const res = await request({ url: 'api/proxy/list' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取代理失败')
       return
@@ -105,7 +105,7 @@ async function save() {
   }
   saving.value = true
   try {
-    const res = await request({ url: '/api/toolbox/proxy/save', method: 'post', data: { ...form } })
+    const res = await request({ url: 'api/proxy/save', method: 'post', data: { ...form } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '保存失败')
       return
@@ -127,7 +127,7 @@ async function remove(row) {
     return
   }
   try {
-    const res = await request({ url: '/api/toolbox/proxy/delete', method: 'post', data: { id: row.id } })
+    const res = await request({ url: 'api/proxy/delete', method: 'post', data: { id: row.id } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '删除失败')
       return
@@ -141,7 +141,7 @@ async function remove(row) {
 
 async function bind(module, proxyId) {
   try {
-    const res = await request({ url: '/api/toolbox/proxy/module', method: 'post', data: { module, proxyId } })
+    const res = await request({ url: 'api/proxy/module', method: 'post', data: { module, proxyId } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '保存失败')
       return

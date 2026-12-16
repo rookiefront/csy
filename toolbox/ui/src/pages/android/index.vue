@@ -71,7 +71,7 @@ const form = reactive({ name: '', device: '', image: '', force: false })
 async function load() {
   loading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/list' })
+    const res = await request({ url: 'api/android/list' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取模拟器失败')
       return
@@ -80,7 +80,7 @@ async function load() {
     engine.value = res.data?.engine || ''
     toolPath.value = res.data?.toolPath || ''
 
-    const dirs = await request({ url: '/api/toolbox/dirs' })
+    const dirs = await request({ url: 'api/dirs' })
     if (dirs.code === 200) {
       const d = dirs.data?.android || {}
       const make = (key, label, placeholder) => ({
@@ -108,7 +108,7 @@ async function load() {
 async function loadDevices() {
   devicesLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/devices' })
+    const res = await request({ url: 'api/android/devices' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取已连接设备失败')
       return
@@ -125,7 +125,7 @@ async function loadDevices() {
 async function loadServices() {
   servicesLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/services' })
+    const res = await request({ url: 'api/android/wireless/services' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取无线调试服务失败')
       return
@@ -146,7 +146,7 @@ async function pair() {
   pairLoading.value = true
   try {
     const res = await request({
-      url: '/api/toolbox/android/wireless/pair',
+      url: 'api/android/wireless/pair',
       method: 'post',
       data: { addr: pairForm.addr.trim(), code: pairForm.code.trim() },
     })
@@ -172,7 +172,7 @@ async function connect() {
   }
   connectLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/connect', method: 'post', data: { addr } })
+    const res = await request({ url: 'api/android/wireless/connect', method: 'post', data: { addr } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '连接失败')
       return
@@ -190,7 +190,7 @@ async function disconnect(row) {
   unplugging.value = row.serial
   try {
     const res = await request({
-      url: '/api/toolbox/android/wireless/disconnect',
+      url: 'api/android/wireless/disconnect',
       method: 'post',
       data: { addr: row.wireless ? row.serial : '' },
     })
@@ -227,7 +227,7 @@ function watchQR() {
 
 async function pollQR() {
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/qr/status' })
+    const res = await request({ url: 'api/android/wireless/qr/status' })
     if (res.code !== 200) return
     applyQRStatus(res.data)
     if (qr.running) return
@@ -249,7 +249,7 @@ async function pollQR() {
 
 async function syncQR() {
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/qr/status' })
+    const res = await request({ url: 'api/android/wireless/qr/status' })
     if (res.code !== 200 || !res.data) return
     applyQRStatus(res.data)
     if (qr.running) watchQR()
@@ -261,7 +261,7 @@ async function syncQR() {
 async function startQR() {
   qrStarting.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/qr/start', method: 'post' })
+    const res = await request({ url: 'api/android/wireless/qr/start', method: 'post' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '生成二维码失败')
       return
@@ -278,7 +278,7 @@ async function startQR() {
 async function stopQR() {
   qrStopping.value = true
   try {
-    const res = await request({ url: '/api/toolbox/android/wireless/qr/stop', method: 'post' })
+    const res = await request({ url: 'api/android/wireless/qr/stop', method: 'post' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '取消配对失败')
       return
@@ -301,7 +301,7 @@ function useService(svc) {
 
 async function loadProxy() {
   try {
-    const res = await request({ url: '/api/toolbox/proxy/list' })
+    const res = await request({ url: 'api/proxy/list' })
     if (res.code !== 200) return
     proxies.value = res.data?.proxies || []
     const hit = (res.data?.modules || []).find(m => m.key === 'android')
@@ -316,7 +316,7 @@ async function saveProxy(value) {
   proxySaving.value = true
   try {
     const res = await request({
-      url: '/api/toolbox/proxy/module',
+      url: 'api/proxy/module',
       method: 'post',
       data: { module: 'android', proxyId: androidProxyId.value },
     })
@@ -334,7 +334,7 @@ async function saveProxy(value) {
 
 async function loadVersions() {
   try {
-    const res = await request({ url: '/api/toolbox/android/versions' })
+    const res = await request({ url: 'api/android/versions' })
     if (res.code !== 200) return
     versions.value = res.data?.list || []
     verABI.value = res.data?.abi || 'x86_64'
@@ -398,7 +398,7 @@ function sleep(ms) {
 async function ensureImage(api) {
   if (versionInstalled(api)) return
   const res = await request({
-    url: '/api/toolbox/android/install-image',
+    url: 'api/android/install-image',
     method: 'post',
     data: { api, tag: verTag.value, abi: verABI.value },
   })
@@ -409,7 +409,7 @@ async function ensureImage(api) {
   const deadline = Date.now() + 20 * 60 * 1000
   while (Date.now() < deadline) {
     await sleep(2000)
-    const st = await request({ url: '/api/toolbox/android/install-status' })
+    const st = await request({ url: 'api/android/install-status' })
     if (st.code === 200 && st.data) {
       Object.assign(imageJob, st.data)
       if (!imageJob.running) {
@@ -424,7 +424,7 @@ async function ensureImage(api) {
 async function stopDevice(row) {
   stopping.value = row.serial
   try {
-    const res = await request({ url: '/api/toolbox/android/stop', method: 'post', data: { serial: row.serial } })
+    const res = await request({ url: 'api/android/stop', method: 'post', data: { serial: row.serial } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '停止失败')
       return
@@ -441,7 +441,7 @@ async function stopDevice(row) {
 async function launch(row) {
   launching.value = row.id
   try {
-    const res = await request({ url: '/api/toolbox/android/launch', method: 'post', data: { id: row.id } })
+    const res = await request({ url: 'api/android/launch', method: 'post', data: { id: row.id } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '启动失败')
       return
@@ -459,7 +459,7 @@ async function openCreate() {
   options.error = ''
   try {
     await loadVersions()
-    const res = await request({ url: '/api/toolbox/android/options' })
+    const res = await request({ url: 'api/android/options' })
     if (res.code !== 200) {
       options.error = res.msg || '读取创建选项失败'
       return
@@ -492,7 +492,7 @@ async function create() {
     const image = imageFor(verAPI.value)
     await ensureImage(verAPI.value)
     const res = await request({
-      url: '/api/toolbox/android/create',
+      url: 'api/android/create',
       method: 'post',
       data: { name: form.name.trim(), device: form.device, image, force: form.force },
     })
@@ -517,7 +517,7 @@ async function remove(row) {
     return
   }
   try {
-    const res = await request({ url: '/api/toolbox/android/delete', method: 'post', data: { name: row.id } })
+    const res = await request({ url: 'api/android/delete', method: 'post', data: { name: row.id } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '删除失败')
       return

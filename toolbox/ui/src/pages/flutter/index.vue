@@ -16,7 +16,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const res = await request({ url: '/api/toolbox/flutter/status' })
+    const res = await request({ url: 'api/flutter/status' })
     if (res.code !== 200) {
       error.value = res.msg || '读取 Flutter 环境失败'
       return
@@ -27,7 +27,7 @@ async function load() {
     raw.value = res.data?.raw || ''
     error.value = res.data?.error || ''
 
-    const dirs = await request({ url: '/api/toolbox/dirs' })
+    const dirs = await request({ url: 'api/dirs' })
     if (dirs.code === 200) {
       const item = dirs.data?.flutter?.bin || {}
       dirItems.value = [{

@@ -6,14 +6,23 @@
 ```
 package toolbox // import "github.com/front-ck996/csy/toolbox"
 
-Package toolbox 面板共用的小工具页面：Vue 构建产物（环境变量 / Java / Flutter / 安卓模拟器 /
-代理管理），go:embed 进二进制后由面板挂一个静态前缀，页面用 iframe 嵌入。
+Package toolbox 面板共用的小工具：Vue 构建产物（环境变量 / Java / Flutter / 安卓模拟器 /
+代理管理）加上对应接口，整块挂到宿主的一个 gin.Group 上。
 
-后端接口仍由宿主项目提供（约定路径 /api/toolbox/*）， 这样前端只维护这一份，后端逻辑在各项目的 toolbox 包里调用 csy 的
-csy_*_util。
+    csytoolbox.RegisterGroup(rEngine.Group("/csy/toolbox", apiAuth),
+    	csytoolbox.WithStore(store.Get, store.Set, store.Delete))
 
+页面在 {prefix}/，接口在 {prefix}/api/...（前端写相对地址）， panel 用 iframe 嵌页面即可；宿主不需要再自己写
+/api/toolbox/* 的接口。
+
+var ProxyModules = []struct{ ... }{ ... }
 func FS() (fs.FS, error)
 func Handler() (http.Handler, error)
-func Register(engine *gin.Engine, prefix string) error
-func RegisterGroup(g *gin.RouterGroup) error
+func Register(engine *gin.Engine, prefix string, opts ...Option) error
+func RegisterGroup(g *gin.RouterGroup, opts ...Option) error
+type EnvVar struct{ ... }
+type KV interface{ ... }
+type Option func(*options)
+    func WithStore(get func(key string) (value string, ok bool, err error), ...) Option
+type ProxyProfile struct{ ... }
 ```

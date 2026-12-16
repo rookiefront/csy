@@ -26,7 +26,7 @@ const projectCount = computed(() => list.value.length)
 async function load() {
   loading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/env/list' })
+    const res = await request({ url: 'api/env/list' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取环境变量失败')
       return
@@ -42,7 +42,7 @@ async function load() {
 async function loadWindows() {
   winLoading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/env/windows' })
+    const res = await request({ url: 'api/env/windows' })
     if (res.code === 200) {
       windows.value = {
         user: res.data?.user || [],
@@ -65,7 +65,7 @@ async function loadProxy() {
   proxyLoading.value = true
   proxyError.value = ''
   try {
-    const res = await request({ url: '/api/toolbox/proxy/list' })
+    const res = await request({ url: 'api/proxy/list' })
     if (res.code !== 200) {
       proxyError.value = res.msg || '读取代理配置失败'
       return
@@ -83,7 +83,7 @@ async function bindProxy(module, proxyId) {
   proxySaving.value = module
   try {
     const res = await request({
-      url: '/api/toolbox/proxy/module',
+      url: 'api/proxy/module',
       method: 'post',
       data: { module, proxyId: proxyId || '' },
     })
@@ -117,7 +117,7 @@ async function save() {
   saving.value = true
   try {
     const res = await request({
-      url: '/api/toolbox/env/save',
+      url: 'api/env/save',
       method: 'post',
       data: { name: form.name.trim(), value: form.value, description: form.description },
     })
@@ -142,7 +142,7 @@ async function remove(row) {
     return
   }
   try {
-    const res = await request({ url: '/api/toolbox/env/delete', method: 'post', data: { name: row.name } })
+    const res = await request({ url: 'api/env/delete', method: 'post', data: { name: row.name } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '删除失败')
       return

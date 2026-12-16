@@ -41,7 +41,7 @@ function onBrandChange() {
 
 async function loadCatalog() {
   try {
-    const res = await request({ url: '/api/toolbox/java/catalog' })
+    const res = await request({ url: 'api/java/catalog' })
     if (res.code !== 200) return
     catalog.value = res.data?.list || []
     if (!versions.value.includes(version.value)) {
@@ -73,7 +73,7 @@ function sourceLabel(source) {
 async function load() {
   loading.value = true
   try {
-    const res = await request({ url: '/api/toolbox/java/list' })
+    const res = await request({ url: 'api/java/list' })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '读取 Java 环境失败')
       return
@@ -85,7 +85,7 @@ async function load() {
     installing.value = !!install.running
     syncTimer()
 
-    const dirs = await request({ url: '/api/toolbox/dirs' })
+    const dirs = await request({ url: 'api/dirs' })
     if (dirs.code === 200) {
       const item = dirs.data?.java?.root || {}
       dirItems.value = [{
@@ -116,7 +116,7 @@ function syncTimer() {
 
 async function poll() {
   try {
-    const res = await request({ url: '/api/toolbox/java/install/status' })
+    const res = await request({ url: 'api/java/install/status' })
     if (res.code !== 200) return
     Object.assign(install, res.data || {})
     if (!install.running) {
@@ -137,7 +137,7 @@ async function poll() {
 async function installJDK() {
   installing.value = true
   try {
-    const res = await request({ url: '/api/toolbox/java/install', method: 'post', data: { url: installURL.value } })
+    const res = await request({ url: 'api/java/install', method: 'post', data: { url: installURL.value } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '启动安装失败')
       installing.value = false
@@ -158,7 +158,7 @@ async function installJDK() {
 
 async function use(row) {
   try {
-    const res = await request({ url: '/api/toolbox/java/use', method: 'post', data: { home: row.home } })
+    const res = await request({ url: 'api/java/use', method: 'post', data: { home: row.home } })
     if (res.code !== 200) {
       ElMessage.error(res.msg || '切换失败')
       return
@@ -176,7 +176,7 @@ function fillDefault() {
 
 async function loadProxy() {
   try {
-    const res = await request({ url: '/api/toolbox/proxy/list' })
+    const res = await request({ url: 'api/proxy/list' })
     if (res.code !== 200) return
     proxies.value = res.data?.proxies || []
     const hit = (res.data?.modules || []).find(m => m.key === 'java')
@@ -191,7 +191,7 @@ async function saveProxy(value) {
   proxySaving.value = true
   try {
     const res = await request({
-      url: '/api/toolbox/proxy/module',
+      url: 'api/proxy/module',
       method: 'post',
       data: { module: 'java', proxyId: javaProxyId.value },
     })

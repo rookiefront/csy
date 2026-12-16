@@ -519,21 +519,25 @@ onUnmounted(stopWatch)
 
       <el-table :data="jobs" v-loading="jobsLoading" style="width: 100%"
                 empty-text="还没有任务，点右上角「新增任务」建一条（可以存很多条）">
-        <el-table-column prop="name" label="名称" width="130"></el-table-column>
-        <el-table-column prop="host" label="主机" width="120"></el-table-column>
-        <el-table-column label="方向" width="120">
+        <el-table-column label="名称 / 主机" width="150">
+          <template #default="{ row }">
+            <div>{{ row.name }}</div>
+            <div class="tip mono" style="margin-top: 2px">{{ row.host }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="方向" width="100">
           <template #default="{ row }">
             {{ directionOf(row.direction) }}
             <span v-if="row.direction === 'watch'" class="tip"> · {{ row.pollSec || 10 }}s</span>
           </template>
         </el-table-column>
-        <el-table-column label="目录" min-width="200">
+        <el-table-column label="目录" min-width="160">
           <template #default="{ row }">
             <div class="dir mono" :title="row.localDir">{{ row.localDir }}</div>
             <div class="dir mono tip" :title="row.remoteDir">→ {{ row.remoteDir }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="上次" width="150">
+        <el-table-column label="上次" width="120">
           <template #default="{ row }">
             <template v-if="row.lastState || isJobRunning(row)">
               <el-tag size="small" :type="jobStateTag(isJobRunning(row) ? 'running' : row.lastState)">
@@ -544,7 +548,7 @@ onUnmounted(stopWatch)
             <span v-else class="tip">还没跑过</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="250" fixed="right">
+        <el-table-column label="操作" width="220" fixed="right">
           <template #default="{ row }">
             <el-button v-if="isJobRunning(row)" link type="danger" :loading="stopping" @click="stopSync">停止</el-button>
             <el-button v-else link type="success" :disabled="status.running" @click="startJob(row)">开始</el-button>

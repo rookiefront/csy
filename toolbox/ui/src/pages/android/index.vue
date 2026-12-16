@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../request'
 import DirSettings from '../DirSettings.vue'
@@ -23,6 +23,37 @@ const connectAddr = ref('')
 const connectLoading = ref(false)
 const unplugging = ref('')
 const stopping = ref('')
+
+// 二维码配对：面板出码，手机/模拟器扫码后这边自动配对 + 连接
+const qr = reactive({
+  running: false,
+  state: 'idle',
+  dataUri: '',
+  serviceName: '',
+  password: '',
+  addr: '',
+  output: '',
+  error: '',
+})
+const qrStarting = ref(false)
+const qrStopping = ref(false)
+let qrTimer = null
+
+const qrStateText = computed(() => ({
+  idle: '未开始',
+  waiting: '等扫码',
+  pairing: '配对中',
+  paired: '已配对（未连接）',
+  connected: '已连接',
+  error: '失败',
+}[qr.state] || '未开始'))
+
+const qrTagType = computed(() => {
+  if (qr.state === 'connected') return 'success'
+  if (qr.state === 'error') return 'danger'
+  if (qr.running) return 'warning'
+  return 'info'
+})
 const versions = ref([])
 const verAPI = ref(34)
 const verTag = ref('google_apis')
@@ -173,6 +204,90 @@ async function disconnect(row) {
     ElMessage.error('断开失败：' + (e.message || e))
   } finally {
     unplugging.value = ''
+  }
+}
+
+function applyQRStatus(data) {
+  if (!data) return
+  Object.assign(qr, data)
+  qr.running = !!data.running
+}
+
+function stopQRPolling() {
+  if (qrTimer) {
+    clearInterval(qrTimer)
+    qrTimer = null
+  }
+}
+
+function watchQR() {
+  stopQRPolling()
+  qrTimer = setInterval(pollQR, 2000)
+}
+
+async function pollQR() {
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/qr/status' })
+    if (res.code !== 200) return
+    applyQRStatus(res.data)
+    if (qr.running) return
+    stopQRPolling()
+    if (qr.state === 'connected') {
+      ElMessage.success('已配对并连接：' + (qr.addr || ''))
+      if (qr.addr) connectAddr.value = qr.addr
+      await loadDevices()
+    } else if (qr.state === 'paired') {
+      ElMessage.warning('配对成功，但没自动连上；用下面的「连接」再连一次')
+      await loadDevices()
+    } else if (qr.state === 'error') {
+      if (qr.error && !qr.error.includes('取消')) ElMessage.error(qr.error)
+    }
+  } catch (e) {
+    // 轮询失败不打断，下一轮再来
+  }
+}
+
+async function syncQR() {
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/qr/status' })
+    if (res.code !== 200 || !res.data) return
+    applyQRStatus(res.data)
+    if (qr.running) watchQR()
+  } catch (e) {
+    // 读不到就当没在配对
+  }
+}
+
+async function startQR() {
+  qrStarting.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/qr/start', method: 'post' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '生成二维码失败')
+      return
+    }
+    applyQRStatus(res.data)
+    watchQR()
+  } catch (e) {
+    ElMessage.error('生成二维码失败：' + (e.message || e))
+  } finally {
+    qrStarting.value = false
+  }
+}
+
+async function stopQR() {
+  qrStopping.value = true
+  try {
+    const res = await request({ url: '/api/toolbox/android/wireless/qr/stop', method: 'post' })
+    if (res.code !== 200) {
+      ElMessage.error(res.msg || '取消配对失败')
+      return
+    }
+    applyQRStatus(res.data)
+  } catch (e) {
+    ElMessage.error('取消配对失败：' + (e.message || e))
+  } finally {
+    qrStopping.value = false
   }
 }
 
@@ -420,6 +535,11 @@ onMounted(() => {
   loadServices()
   loadVersions()
   loadProxy()
+  syncQR()
+})
+
+onUnmounted(() => {
+  stopQRPolling()
 })
 </script>
 
@@ -496,8 +616,32 @@ onMounted(() => {
           <el-button size="small" :loading="servicesLoading" @click="loadServices">发现设备</el-button>
         </div>
       </template>
+      <div class="tip">两种配对方式任选一种；配对成功后设备会出现在上面的「已连接设备」里。</div>
+
+      <div class="qr-block">
+        <div class="qr-head">
+          <span>二维码配对</span>
+          <el-button size="small" type="primary" :loading="qrStarting" :disabled="qr.running" @click="startQR">
+            生成二维码
+          </el-button>
+          <el-button v-if="qr.running" size="small" :loading="qrStopping" @click="stopQR">取消</el-button>
+          <el-tag size="small" :type="qrTagType">{{ qrStateText }}</el-tag>
+        </div>
+        <div class="tip">
+          手机 / 模拟器打开「开发者选项 → 无线调试 → 使用二维码配对设备」，扫下面这张码；
+          扫完这边会自动配对并连接（最多等 3 分钟）。
+        </div>
+        <div v-if="qr.dataUri" class="qr-img">
+          <img :src="qr.dataUri" alt="无线调试配对二维码" />
+        </div>
+        <div v-if="qr.addr" class="tip">设备地址：{{ qr.addr }}</div>
+        <div v-if="qr.output" class="tip mono">{{ qr.output }}</div>
+        <div v-if="qr.error" class="tip error">{{ qr.error }}</div>
+      </div>
+
+      <div class="qr-head" style="margin-top: 16px">配对码配对</div>
       <div class="tip">
-        手机打开「开发者选项 → 无线调试」，先「使用配对码配对设备」，把手机显示的
+        手机打开「开发者选项 → 无线调试 → 使用配对码配对设备」，把手机显示的
         <b>IP:配对端口</b> 和 <b>6 位配对码</b> 填到下面；配对成功后再用「连接地址」连（一般是 IP:5555，以手机显示为准）。
       </div>
       <el-form label-width="96px" style="max-width: 760px; margin-top: 10px">
@@ -603,4 +747,9 @@ onMounted(() => {
 .devenv-page .actions { display: flex; gap: 8px; }
 .devenv-page .tip { color: #909399; font-size: 12px; margin-top: 6px; }
 .devenv-page .tip.error { color: #f56c6c; }
+.devenv-page .tip.mono { white-space: pre-wrap; font-family: Consolas, Menlo, monospace; }
+.devenv-page .qr-block { margin-top: 12px; padding: 10px 12px; border: 1px solid #ebeef5; border-radius: 6px; }
+.devenv-page .qr-head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.devenv-page .qr-img { margin-top: 10px; }
+.devenv-page .qr-img img { width: 220px; height: 220px; image-rendering: pixelated; border: 1px solid #f0f0f0; }
 </style>

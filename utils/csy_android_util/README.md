@@ -16,10 +16,13 @@ Package csy_android_util Android SDK / 模拟器（AVD）相关的小工具：
 只依赖调用方注入的 Runner（执行命令用）和 Env（取环境变量）， 不依赖 gin / 数据库，Flutter 那套在 csy_flutter_util
 里，两边互不引用。
 
+const QRServiceNamePrefix = "ADBQR-" ...
+func BuildQRPayload(serviceName, password string) string
 func Contains(list []string, want string) bool
 func DefaultABI() string
 func ImageAPINumber(image string) string
 func ImageTagLabel(image string) string
+func PairGUID(output string) string
 func PrettyDevice(id string) string
 func ResolveAvdmanager(root string) string
 func SanitizeAVDName(name string) string
@@ -35,8 +38,12 @@ type Emulator struct{ ... }
 type Env func(key, fallback string) string
 type Preset struct{ ... }
     func BuildPresets(devices, images []string) []Preset
+type QRPairing struct{ ... }
+    func NewQRPairing() QRPairing
+    func ParseQRPayload(payload string) (QRPairing, error)
 type Resolver struct{ ... }
 type Runner interface{ ... }
 type WirelessService struct{ ... }
+    func MatchWirelessService(list []WirelessService, name, kind string) (WirelessService, bool)
     func ParseMDNSServices(output string) []WirelessService
 ```

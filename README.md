@@ -25,6 +25,7 @@ HTTP 接口代理、文件保存接口、下载、字符集/加解密、运行�
 | `utils/csy_deepcopy_util` / `0_extend/deepcopy` | 深拷贝 |
 | `utils/csy_color_util` | 颜色处理 |
 | `utils/csy_image_util` | 图片处理（imaging） |
+| `utils/csy_qrcode_util` | 二维码生成（PNG / data URI / 终端字符画） |
 | `utils/csy_ip_util` | IP 处理 |
 | `utils/csy_domain_util` | 域名处理 |
 | `utils/csy_env_util` | 本机环境变量读写小工具 |
@@ -38,7 +39,7 @@ HTTP 接口代理、文件保存接口、下载、字符集/加解密、运行�
 | `utils/csy_assert_util` | 断言 |
 | `utils/csy_art_util` | 字幕/时间轴小工具（SRT） |
 | `utils/csy_device_util` | 打开 URL、是否锁屏 |
-| `utils/csy_android_util` | Android SDK / AVD 模拟器 |
+| `utils/csy_android_util` | Android SDK / AVD 模拟器、无线调试（配对码 / 二维码配对） |
 | `utils/csy_jdk_util` | 本机 JDK 安装 / 切换 |
 | `utils/csy_flutter_util` | Flutter 环境 |
 | `utils/csy_apidoc_util` | 接口文档数据源：手写清单 / gin 路由表生成 + OpenAPI + Knife4j |

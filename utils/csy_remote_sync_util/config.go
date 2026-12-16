@@ -348,7 +348,7 @@ func Probe(cfg Config) ProbeResult {
 		res.Servers = strings.Split(servers, "\n")
 	}
 	res.SSHDSubsys = strings.TrimSpace(runRemote(client,
-		`grep -i '^[[:space:]]*Subsystem' /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config`))
+		`for f in /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config; do [ -f "$f" ] && grep -i '^[[:space:]]*Subsystem' "$f"; done`))
 	if !res.SCP {
 		if out, err := runRemoteErr(client, "command -v scp"); err == nil && strings.TrimSpace(out) != "" {
 			res.SCP = true

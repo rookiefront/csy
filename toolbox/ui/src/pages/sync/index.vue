@@ -119,6 +119,7 @@ async function removeHost(row) {
 const jobs = ref([])
 const jobsLoading = ref(false)
 const runName = ref('')
+const jobsCard = ref(null)
 
 async function loadJobs() {
   jobsLoading.value = true
@@ -172,7 +173,11 @@ async function saveJob() {
       return
     }
     jobs.value = res.data?.list || []
-    ElMessage.success('已保存，以后在「常用任务」里点开始就行')
+    const n = jobs.value.length
+    const name = runName.value.trim()
+    ElMessage.success(n > 1 ? `已保存「${name}」，常用任务里现在有 ${n} 条` : `已保存「${name}」，以后在「常用任务」里点开始就能再跑`)
+    // 保存完直接把列表滚出来，省得以为没存上
+    jobsCard.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   } catch (e) {
     ElMessage.error('保存失败：' + (e.message || e))
   }
@@ -497,10 +502,10 @@ onUnmounted(stopWatch)
       </el-table>
     </el-card>
 
-    <el-card shadow="never" style="margin-bottom: 14px">
+    <el-card ref="jobsCard" shadow="never" style="margin-bottom: 14px">
       <template #header>
         <div class="head">
-          <span>常用任务</span>
+          <span>常用任务（{{ jobs.length }}）</span>
           <span class="actions">
             <el-button size="small" :loading="jobsLoading" @click="loadJobs">刷新</el-button>
           </span>

@@ -26,6 +26,7 @@ HTTP 接口代理、文件保存接口、下载、字符集/加解密、运行�
 | `utils/csy_color_util` | 颜色处理 |
 | `utils/csy_image_util` | 图片处理（imaging） |
 | `utils/csy_qrcode_util` | 二维码生成（PNG / data URI / 终端字符画） |
+| `utils/csy_mdns_util` | 局域网服务发现（mDNS / DNS-SD，不依赖 Bonjour） |
 | `utils/csy_ip_util` | IP 处理 |
 | `utils/csy_domain_util` | 域名处理 |
 | `utils/csy_env_util` | 本机环境变量读写小工具 |

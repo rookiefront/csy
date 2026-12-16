@@ -105,11 +105,11 @@ func TestFindWirelessService(t *testing.T) {
 		},
 		Env: func(string, string) string { return "" },
 	}
-	svc, ok, err := r.FindWirelessService("ADBQR-Ab3dE9xZ", ServicePairing)
+	svc, ok, err := r.FindWirelessService("ADBQR-Ab3dE9xZ", ServicePairing, 0)
 	if err != nil || !ok || svc.Address != "192.168.1.7:37051" {
 		t.Fatalf("查找失败：%v %v %+v", err, ok, svc)
 	}
-	if _, ok, err := r.FindWirelessService("ADBQR-none", ServicePairing); err != nil || ok {
+	if _, ok, err := r.FindWirelessService("ADBQR-none", ServicePairing, 0); err != nil || ok {
 		t.Fatalf("不该找到：%v %v", err, ok)
 	}
 }

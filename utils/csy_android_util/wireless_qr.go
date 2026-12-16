@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
+
+	"github.com/front-ck996/csy/utils/csy_mdns_util"
 )
 
 // 无线调试「二维码配对」（Android 11+）：
@@ -32,6 +36,10 @@ const (
 	ServicePairing = "adb-tls-pairing"
 	// ServiceConnect 连接阶段广播的服务（配对成功后才能连）
 	ServiceConnect = "adb-tls-connect"
+
+	// servicePairingDNS / serviceConnectDNS mDNS 里的完整服务类型
+	servicePairingDNS = "_adb-tls-pairing._tcp"
+	serviceConnectDNS = "_adb-tls-connect._tcp"
 )
 
 // QRPairing 一次二维码配对要用的材料
@@ -100,14 +108,84 @@ func MatchWirelessService(list []WirelessService, name, kind string) (WirelessSe
 	return WirelessService{}, false
 }
 
-// FindWirelessService 拉一次 adb mdns services，找名字（和类型）对得上的那条服务。
-func (r Resolver) FindWirelessService(name, kind string) (WirelessService, bool, error) {
-	list, _, err := r.WirelessServices()
+// DiscoverWireless 找局域网里可无线调试的服务：
+//   - 先用 adb mdns services（macOS / 装了 Bonjour 的机器走系统发现）
+//   - 再自己发一遍 mDNS 查询（Windows 没装 Bonjour 时 adb 那套是空的）
+//
+// kind 传 ServicePairing / ServiceConnect 限定类型，传空表示两类都要。
+func (r Resolver) DiscoverWireless(kind string, wait time.Duration) ([]WirelessService, error) {
+	list := make([]WirelessService, 0, 8)
+	seen := make(map[string]bool)
+	add := func(svc WirelessService) {
+		if svc.Address == "" {
+			return
+		}
+		key := svc.Name + "|" + svc.Address
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		list = append(list, svc)
+	}
+
+	kindKey := strings.ToLower(strings.TrimSpace(kind))
+	if r.Runner != nil {
+		if adbList, _, err := r.WirelessServices(); err == nil {
+			for _, svc := range adbList {
+				if kindKey != "" && !strings.Contains(strings.ToLower(svc.Service), kindKey) {
+					continue
+				}
+				add(svc)
+			}
+		}
+	}
+	// adb 已经认到要的那类服务，就不用再自己查一遍了
+	if kindKey != "" && len(list) > 0 {
+		sortWireless(list)
+		return list, nil
+	}
+
+	services, err := csy_mdns_util.BrowseAll(wirelessDNSTypes(kindKey), wait)
+	if err != nil && len(list) == 0 {
+		return nil, err
+	}
+	for _, service := range services {
+		add(WirelessService{Name: service.Name, Service: service.Type, Address: service.Address()})
+	}
+	sortWireless(list)
+	return list, nil
+}
+
+// FindWirelessService 找名字（和类型）对得上的那条服务。
+func (r Resolver) FindWirelessService(name, kind string, wait time.Duration) (WirelessService, bool, error) {
+	list, err := r.DiscoverWireless(kind, wait)
 	if err != nil {
 		return WirelessService{}, false, err
 	}
 	svc, ok := MatchWirelessService(list, name, kind)
 	return svc, ok, nil
+}
+
+// wirelessDNSTypes 把服务类型换成 mDNS 的完整类型。
+func wirelessDNSTypes(kind string) []string {
+	switch kind {
+	case ServicePairing:
+		return []string{servicePairingDNS}
+	case ServiceConnect:
+		return []string{serviceConnectDNS}
+	default:
+		return []string{servicePairingDNS, serviceConnectDNS}
+	}
+}
+
+// sortWireless 按服务类型 + 名字排序，页面列表稳定一些。
+func sortWireless(list []WirelessService) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Service != list[j].Service {
+			return list[i].Service < list[j].Service
+		}
+		return list[i].Name < list[j].Name
+	})
 }
 
 var pairGUIDPattern = regexp.MustCompile(`\[guid=([^\]\s]+)\]`)

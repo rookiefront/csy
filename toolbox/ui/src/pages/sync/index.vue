@@ -278,7 +278,7 @@ const starting = ref(false)
 const stopping = ref(false)
 
 const status = reactive({
-  running: false, state: 'idle', host: '', direction: 'push',
+  name: '', running: false, state: 'idle', host: '', direction: 'push',
   localDir: '', remoteDir: '', dryRun: false,
   phase: '', path: '', index: 0, total: 0, bytes: 0, totalBytes: 0,
   uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, passes: 0, lastPass: '', transport: '',
@@ -299,6 +299,23 @@ function scrollLog() {
 function openLog() {
   logVisible.value = true
   nextTick(scrollLog)
+}
+
+// 这条任务是不是正在跑的那条（同一条任务才能就地「停止」）
+function isJobRunning(row) {
+  return !!(status.running && status.name && status.name === row.name)
+}
+
+// 列表里直接看日志：日志是单例的，跑哪条显示哪条
+function openJobLog(row) {
+  if (!status.log.length) {
+    ElMessage.info(isJobRunning(row) ? '这条任务刚启动，还没写日志' : '还没有日志，跑一次就有了')
+    return
+  }
+  if (status.name && status.name !== row.name) {
+    ElMessage.info(`当前日志属于「${status.name}」，日志一次只保留最近一跑`)
+  }
+  openLog()
 }
 
 async function copyLog() {
@@ -502,31 +519,36 @@ onUnmounted(stopWatch)
 
       <el-table :data="jobs" v-loading="jobsLoading" style="width: 100%"
                 empty-text="还没有任务，点右上角「新增任务」建一条（可以存很多条）">
-        <el-table-column prop="name" label="名称" width="160"></el-table-column>
-        <el-table-column prop="host" label="主机" width="130"></el-table-column>
-        <el-table-column label="方向" width="110">
-          <template #default="{ row }">{{ directionOf(row.direction) }}</template>
-        </el-table-column>
-        <el-table-column prop="localDir" label="本地目录" min-width="200" show-overflow-tooltip></el-table-column>
-        <el-table-column prop="remoteDir" label="远端目录" min-width="180" show-overflow-tooltip></el-table-column>
-        <el-table-column label="轮询" width="80">
+        <el-table-column prop="name" label="名称" width="130"></el-table-column>
+        <el-table-column prop="host" label="主机" width="120"></el-table-column>
+        <el-table-column label="方向" width="120">
           <template #default="{ row }">
-            <span v-if="row.direction === 'watch'">{{ row.pollSec || 10 }} 秒</span>
-            <span v-else>—</span>
+            {{ directionOf(row.direction) }}
+            <span v-if="row.direction === 'watch'" class="tip"> · {{ row.pollSec || 10 }}s</span>
           </template>
         </el-table-column>
-        <el-table-column label="上次" width="170">
+        <el-table-column label="目录" min-width="200">
           <template #default="{ row }">
-            <el-tag v-if="row.lastState" size="small" :type="jobStateTag(row.lastState)">
-              {{ jobStateText(row.lastState) }}
-            </el-tag>
-            <span class="tip" v-if="row.lastRunAt" style="margin-left: 6px">{{ row.lastRunAt }}</span>
-            <span v-if="!row.lastState" class="tip">还没跑过</span>
+            <div class="dir mono" :title="row.localDir">{{ row.localDir }}</div>
+            <div class="dir mono tip" :title="row.remoteDir">→ {{ row.remoteDir }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="190" fixed="right">
+        <el-table-column label="上次" width="150">
           <template #default="{ row }">
-            <el-button link type="success" :disabled="status.running" @click="startJob(row)">开始</el-button>
+            <template v-if="row.lastState || isJobRunning(row)">
+              <el-tag size="small" :type="jobStateTag(isJobRunning(row) ? 'running' : row.lastState)">
+                {{ jobStateText(isJobRunning(row) ? 'running' : row.lastState) }}
+              </el-tag>
+              <div v-if="row.lastRunAt" class="tip" style="margin-top: 2px">{{ row.lastRunAt }}</div>
+            </template>
+            <span v-else class="tip">还没跑过</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="250" fixed="right">
+          <template #default="{ row }">
+            <el-button v-if="isJobRunning(row)" link type="danger" :loading="stopping" @click="stopSync">停止</el-button>
+            <el-button v-else link type="success" :disabled="status.running" @click="startJob(row)">开始</el-button>
+            <el-button link type="primary" @click="openJobLog(row)">日志</el-button>
             <el-button link type="primary" @click="openJob(row)">编辑</el-button>
             <el-button link type="danger" @click="removeJob(row)">删除</el-button>
           </template>
@@ -658,7 +680,7 @@ onUnmounted(stopWatch)
       </div>
     </el-card>
 
-    <el-dialog v-model="logVisible" title="同步日志" fullscreen>
+    <el-dialog v-model="logVisible" :title="status.name ? `同步日志 · ${status.name}` : '同步日志'" fullscreen>
       <pre ref="logBox" class="log log-full">{{ status.log.length ? status.log.join('\n') : '还没有日志' }}</pre>
       <template #footer>
         <el-button @click="copyLog" :disabled="!status.log.length">复制全部</el-button>
@@ -747,6 +769,7 @@ onUnmounted(stopWatch)
 .devenv-page .tip { color: #909399; font-size: 12px; margin-top: 8px; }
 .devenv-page .tip.error { color: #f56c6c; }
 .devenv-page .mono { font-family: ui-monospace, Consolas, monospace; }
+.devenv-page .dir { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .devenv-page .log {
   margin-top: 10px;
   max-height: 240px;

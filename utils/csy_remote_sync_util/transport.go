@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -60,14 +62,32 @@ func shellQuote(s string) string {
 }
 
 // execFS 用 SSH exec 当「穷人版 SFTP」：不依赖 sftp 子系统、不依赖 sftp-server，
-// 只要能 SSH 登录、能跑 sh / cat / mv / rm / mkdir / stat 就行。
+// 只要能 SSH 登录、能跑 cat / mv / rm / mkdir / stat 就行。
+//
+// 两个坑要注意（有些服务器给的是受限 shell，rbash）：
+//   - rbash 不许 cd、不许任何输出重定向，所以命令里不能出现 `>`、`2>/dev/null`、`cd`；
+//   - rbash 下上传没法 `cat > 文件`，改用 scp -t（和 Xftp 自动回退 SCP 一样）。
 type execFS struct {
-	client *ssh.Client
+	client     *ssh.Client
+	restricted bool // 登录 shell 是受限 shell（rbash 之类）
+	hasSCP     bool // 远端有 scp，受限时代替 cat > 写文件
+}
+
+// newExecFS 连上后先探一下：是不是受限 shell、有没有 scp。
+func newExecFS(client *ssh.Client) *execFS {
+	e := &execFS{client: client}
+	if _, err := e.run("echo csy-probe > /dev/null"); err != nil {
+		e.restricted = true
+	}
+	if _, err := e.run("command -v scp"); err == nil {
+		e.hasSCP = true
+	}
+	return e
 }
 
 func (e *execFS) Close() error { return nil }
 
-// run 在远端跑一条 sh 命令，返回 stdout。
+// run 在远端跑一条命令，返回 stdout。
 func (e *execFS) run(cmd string) (string, error) {
 	session, err := e.client.NewSession()
 	if err != nil {
@@ -83,10 +103,11 @@ func (e *execFS) run(cmd string) (string, error) {
 }
 
 // statCmd 拿「类型 + 大小 + 修改时间」：先试 GNU/busybox 的 stat -c，再试 BSD/macOS 的 -f。
+// 这里不能用 2>/dev/null（受限 shell 会直接报错），失败的 stderr 留给调用方忽略。
 func statCmd(p string) string {
 	q := shellQuote(p)
 	return fmt.Sprintf(`p=%s; if [ -d "$p" ]; then t=d; elif [ -e "$p" ]; then t=f; else echo MISSING; exit 3; fi; `+
-		`s=$(stat -c '%%s %%Y' "$p" 2>/dev/null || stat -f '%%z %%m' "$p" 2>/dev/null); echo "$t $s"`, q)
+		`s=$(stat -c '%%s %%Y' "$p" || stat -f '%%z %%m' "$p"); echo "$t $s"`, q)
 }
 
 func (e *execFS) Stat(name string) (fs.FileInfo, error) {
@@ -108,12 +129,12 @@ func (e *execFS) Stat(name string) (fs.FileInfo, error) {
 }
 
 func (e *execFS) ReadDir(name string) ([]fs.FileInfo, error) {
+	// 不用 cd、不用任何重定向（受限 shell 都不允许）：直接给 find 一个绝对目录。
 	// 用 -type f / -type d 分开列，各带一个类型前缀（不依赖 stat 的 %F，busybox 上也稳）；
 	// 分隔用空格而不是 \t：busybox 的 stat -c 不认 \t 转义。
-	cmd := fmt.Sprintf(`cd %s 2>/dev/null || exit 4; `+
-		`find . -mindepth 1 -maxdepth 1 -type f -exec stat -c 'F %%s %%Y %%n' {} + 2>/dev/null; `+
-		`find . -mindepth 1 -maxdepth 1 -type d -exec stat -c 'D %%s %%Y %%n' {} + 2>/dev/null`,
-		shellQuote(name))
+	q := shellQuote(name)
+	cmd := fmt.Sprintf(`find %s -mindepth 1 -maxdepth 1 -type f -exec stat -c 'F %%s %%Y %%n' {} +; `+
+		`find %s -mindepth 1 -maxdepth 1 -type d -exec stat -c 'D %%s %%Y %%n' {} +`, q, q)
 	out, err := e.run(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("读远端目录失败 %s：%w", name, err)
@@ -162,7 +183,7 @@ func (e *execFS) Remove(name string) error {
 
 func (e *execFS) RemoveDirectory(name string) error {
 	// 目录不空就算了（和 sftp 的语义一致，调用方也是尽力而为）
-	_, _ = e.run(fmt.Sprintf(`rmdir -- %s 2>/dev/null`, shellQuote(name)))
+	_, _ = e.run(fmt.Sprintf(`rmdir -- %s`, shellQuote(name)))
 	return nil
 }
 
@@ -175,15 +196,25 @@ func (e *execFS) Rename(oldpath, newpath string) error {
 }
 
 func (e *execFS) Chmod(name string, mode fs.FileMode) error {
-	_, err := e.run(fmt.Sprintf(`chmod %o -- %s 2>/dev/null`, mode.Perm(), shellQuote(name)))
+	_, err := e.run(fmt.Sprintf(`chmod %o -- %s`, mode.Perm(), shellQuote(name)))
 	return err
 }
 
 func (e *execFS) Chtimes(name string, atime, mtime time.Time) error {
-	// 用 -t 而不是 -d @时间戳：busybox / GNU / BSD 都认这个格式；
-	// 统一按 UTC 写，避免远端时区和本机不一致（不然下次会以为文件又变了）
-	_, err := e.run(fmt.Sprintf(`TZ=UTC touch -m -t %s -- %s 2>/dev/null`,
-		mtime.UTC().Format("200601021504.05"), shellQuote(name)))
+	// 时间要对到「同一个瞬间」：先试 GNU/busybox 的 -d @秒（不涉及时区）；
+	// 不行就让远端 date 把时间戳转成它自己的本地时间，再 touch -t（BSD/macOS 用 date -r）。
+	epoch := mtime.Unix()
+	q := shellQuote(name)
+	if _, err := e.run(fmt.Sprintf(`touch -m -d @%d -- %s`, epoch, q)); err == nil {
+		return nil
+	}
+	cmd := fmt.Sprintf(`ts=$(date -d @%d '+%%Y%%m%%d%%H%%M.%%S' || date -r %d '+%%Y%%m%%d%%H%%M.%%S'); touch -m -t "$ts" -- %s`,
+		epoch, epoch, q)
+	if _, err := e.run(cmd); err == nil {
+		return nil
+	}
+	// 最后退回「按 UTC 写」，远端时区就是 UTC 的话也是准的
+	_, err := e.run(fmt.Sprintf(`touch -m -t %s -- %s`, mtime.UTC().Format("200601021504.05"), q))
 	return err
 }
 
@@ -206,6 +237,16 @@ func (e *execFS) Open(name string) (io.ReadCloser, error) {
 }
 
 func (e *execFS) Create(name string) (io.WriteCloser, error) {
+	// 受限 shell 不允许重定向，`cat > 文件` 用不了：先落到本地临时文件，
+	// 关闭时再用 scp -t 推上去（Xftp 回退 SCP 走的就是这个）
+	if e.restricted {
+		f, err := os.CreateTemp("", "csy-sync-*")
+		if err != nil {
+			return nil, err
+		}
+		return &scpSpoolWriter{fs: e, remote: name, file: f}, nil
+	}
+
 	session, err := e.client.NewSession()
 	if err != nil {
 		return nil, err
@@ -221,6 +262,94 @@ func (e *execFS) Create(name string) (io.WriteCloser, error) {
 		return nil, fmt.Errorf("远端写文件失败 %s：%w", name, err)
 	}
 	return &sessionWriter{in: stdin, session: session}, nil
+}
+
+// scpSpoolWriter 受限 shell 时的上传：写本地临时文件，Close 时用 scp -t 发过去。
+type scpSpoolWriter struct {
+	fs     *execFS
+	remote string
+	file   *os.File
+}
+
+func (w *scpSpoolWriter) Write(p []byte) (int, error) { return w.file.Write(p) }
+
+func (w *scpSpoolWriter) Close() error {
+	name := w.file.Name()
+	if err := w.file.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	defer os.Remove(name)
+	return w.fs.scpUpload(name, w.remote)
+}
+
+// scpUpload 按 SCP 的老协议往远端写一个文件（scp -t 只负责收）。
+func (e *execFS) scpUpload(localPath, remotePath string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	session, err := e.client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var errBuf strings.Builder
+	session.Stderr = &errBuf
+
+	// scp -t 的参数是「收到哪个目录里」，带空格的路径要引号
+	if err := session.Start("scp -t " + shellQuote(path.Dir(remotePath))); err != nil {
+		return fmt.Errorf("远端启动 scp 失败：%w", err)
+	}
+
+	ack := func() error {
+		var b [1]byte
+		if _, err := io.ReadFull(stdout, b[:]); err != nil {
+			return fmt.Errorf("scp 没有响应：%w（%s）", err, strings.TrimSpace(errBuf.String()))
+		}
+		if b[0] != 0 {
+			return fmt.Errorf("scp 拒绝：%s", strings.TrimSpace(errBuf.String()))
+		}
+		return nil
+	}
+	if err := ack(); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdin, "C0644 %d %s\n", info.Size(), baseName(remotePath)); err != nil {
+		return err
+	}
+	if err := ack(); err != nil {
+		return err
+	}
+	if _, err := io.Copy(stdin, f); err != nil {
+		return fmt.Errorf("scp 上传中断：%w", err)
+	}
+	if _, err := stdin.Write([]byte{0}); err != nil {
+		return err
+	}
+	if err := ack(); err != nil {
+		return err
+	}
+	// 收尾直接关 stdin 就行：再补一个 0 字节 scp 会当成异常退出（status 1）
+	_ = stdin.Close()
+	if err := session.Wait(); err != nil {
+		return fmt.Errorf("scp 上传 %s 失败：%v（%s）", remotePath, err, strings.TrimSpace(errBuf.String()))
+	}
+	return nil
 }
 
 type sessionReader struct {

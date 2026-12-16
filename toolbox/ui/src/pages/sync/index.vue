@@ -73,7 +73,7 @@ async function saveHost() {
 const probeVisible = ref(false)
 const probing = ref('')
 const probe = reactive({
-  ssh: false, sftp: false, fallback: false, transport: '', system: '', scp: false,
+  ssh: false, sftp: false, fallback: false, transport: '', restricted: false, system: '', scp: false,
   servers: [], sshdSubsystem: '', error: '', hint: '',
 })
 
@@ -689,6 +689,9 @@ onUnmounted(stopWatch)
         </el-tag>
         <el-tag v-if="probe.transport === 'ssh-exec'" size="small" type="warning" style="margin-left: 8px">
           没有 sftp 服务，同步会走 SSH 命令直连（不用改远端）
+        </el-tag>
+        <el-tag v-if="probe.restricted" size="small" type="danger" style="margin-left: 8px">
+          远端是受限 shell（rbash），上传走 scp
         </el-tag>
       </div>
       <div class="tip" v-if="probe.transport">

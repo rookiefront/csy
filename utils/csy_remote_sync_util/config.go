@@ -151,7 +151,13 @@ func DialFS(cfg Config) (*ssh.Client, remoteFS, string, error) {
 	}
 	// 最后一条路：SSH 命令直连。先确认远端能跑 sh（Windows 之类会失败）
 	if _, err := runRemoteErr(client, "sh -c 'echo ok'"); err == nil {
-		return client, &execFS{client: client}, TransportSSHExec, nil
+		efs := newExecFS(client)
+		if efs.restricted && !efs.hasSCP {
+			_ = client.Close()
+			return nil, nil, "", fmt.Errorf("远端是受限 shell（rbash 之类）：既不能输出重定向、也没有 scp，" +
+				"传不了文件；要么给这个用户换回普通 bash，要么装上 openssh-client（scp）")
+		}
+		return client, efs, TransportSSHExec, nil
 	}
 	_ = client.Close()
 	return nil, nil, "", fmt.Errorf("连上了 SSH，但 SFTP 打不开、sftp-server 没有、远端也跑不了 sh：%w（%s）",
@@ -286,6 +292,7 @@ type ProbeResult struct {
 	Servers    []string `json:"servers"`       // 远端找到的 sftp-server
 	SSHDSubsys string   `json:"sshdSubsystem"` // sshd_config 里的 Subsystem 行
 	SCP        bool     `json:"scp"`           // 远端有没有 scp（Xftp 那种自动回退靠它）
+	Restricted bool     `json:"restricted"`    // 登录 shell 是受限 shell（rbash 之类）
 	Error      string   `json:"error"`         // 原始错误（SFTP 打不开时）
 	Hint       string   `json:"hint"`          // 给人看的修法
 }
@@ -316,23 +323,36 @@ func Probe(cfg Config) ProbeResult {
 			_ = fb.Close()
 		} else if _, shErr := runRemoteErr(client, "sh -c 'echo ok'"); shErr == nil {
 			// 子系统没有、sftp-server 也没有，但能跑 sh：同步会自动走 SSH 命令直连
-			res.Transport = TransportSSHExec
-			res.Hint = "这台远端没有 sftp 子系统也没有 sftp-server，同步会自动退回 SSH 命令直连（和 Xftp 自动用 SCP 一个道理），不用改远端配置；想更快可以装 openssh-sftp-server"
+			efs := newExecFS(client)
+			res.Restricted = efs.restricted
+			res.SCP = efs.hasSCP
+			if efs.restricted && !efs.hasSCP {
+				res.Hint = "远端是受限 shell（rbash 之类），不能重定向也没有 scp，传不了文件；给这个用户换回普通 bash，或装上 openssh-client"
+			} else if efs.restricted {
+				res.Transport = TransportSSHExec
+				res.Hint = "远端是受限 shell（rbash），同步会走 SSH 命令直连 + scp 上传；不用改远端配置"
+			} else {
+				res.Transport = TransportSSHExec
+				res.Hint = "这台远端没有 sftp 子系统也没有 sftp-server，同步会自动退回 SSH 命令直连（和 Xftp 自动用 SCP 一个道理），不用改远端配置；想更快可以装 openssh-sftp-server"
+			}
 		} else {
 			res.Hint = sftpFixHint
 		}
 	}
 
-	res.System = strings.TrimSpace(runRemote(client, "uname -a 2>/dev/null || ver 2>/dev/null"))
+	// 体检命令也别用重定向（受限 shell 会直接报错）
+	res.System = strings.TrimSpace(runRemote(client, "uname -a"))
 	servers := strings.TrimSpace(runRemote(client,
-		`sh -c 'for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server /usr/lib/ssh/sftp-server; do [ -x "$p" ] && echo "$p"; done; command -v sftp-server 2>/dev/null' 2>/dev/null`))
+		`for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server /usr/lib/ssh/sftp-server; do [ -x "$p" ] && echo "$p"; done; command -v sftp-server`))
 	if servers != "" {
 		res.Servers = strings.Split(servers, "\n")
 	}
 	res.SSHDSubsys = strings.TrimSpace(runRemote(client,
-		`grep -i '^[[:space:]]*Subsystem' /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config 2>/dev/null`))
-	if out, err := runRemoteErr(client, "sh -c 'command -v scp'"); err == nil && strings.TrimSpace(out) != "" {
-		res.SCP = true
+		`grep -i '^[[:space:]]*Subsystem' /etc/ssh/sshd_config /usr/local/etc/ssh/sshd_config`))
+	if !res.SCP {
+		if out, err := runRemoteErr(client, "command -v scp"); err == nil && strings.TrimSpace(out) != "" {
+			res.SCP = true
+		}
 	}
 	return res
 }

@@ -55,7 +55,7 @@ HTTP 接口代理、文件保存接口、下载、字符集/加解密、运行�
 | `common_handle/store` | bbolt 键值存储 |
 | `define_api` | 统一 JSON 返回结构 |
 | `gin_middleware` | gin 中间件：CORS、Basic Auth、swagger、模板文件 |
-| `toolbox` | 面板共用小工具（Vue + go:embed，页面 + 接口）：环境变量 / Java / Flutter / 安卓模拟器 / 代理管理 / 远程同步，`RegisterGroup(一个 gin.Group)` 整块挂载 |
+| `toolbox` | 面板共用小工具（Vue + go:embed，页面 + 接口）：环境变量 / Java / Flutter / 安卓模拟器 / 代理管理 / 远程同步，页面表格统一用 `components/EditableTable.vue`（编号 + 行内编辑 + 展开），`RegisterGroup(一个 gin.Group)` 整块挂载 |
 | `csy_constant` | 常量 |
 | `0_test` | 各工具的一次性试验 / 示例程序（package main） |
 

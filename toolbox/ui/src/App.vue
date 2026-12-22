@@ -1,8 +1,10 @@
 <script setup>
 import { onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 const route = useRoute()
+const router = useRouter()
+const ready = ref(false)
 const tabs = [
   { path: '/env', label: '环境变量' },
   { path: '/java', label: 'Java 环境' },
@@ -37,9 +39,14 @@ function notifyParent(path) {
   }
 }
 
-watch(() => route.path, path => notifyParent(path), { immediate: true })
+watch(() => route.path, path => {
+  if (ready.value && path && path !== '/') notifyParent(path)
+})
 
-onMounted(() => {
+onMounted(async () => {
+  // 等 hash 路由解析完再报路径，否则初始的 "/" 会被父页面当成默认页覆盖掉 URL 参数
+  await router.isReady()
+  ready.value = true
   notifyParent(route.path)
   loadBuild()
 })

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,10 +13,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// RealtimeOptions 实时同步的节奏。
+// RealtimeOptions 实时同步的方向和节奏。
 type RealtimeOptions struct {
-	Debounce time.Duration // 本地连续改动合并多久再跑一轮，默认 800ms
-	Poll     time.Duration // 多久扫一遍远端（远端没法监听），默认 10s
+	Direction string        // both（默认，双向）/ push（只推）/ pull（只拉）
+	Debounce  time.Duration // 本地连续改动合并多久再跑一轮，默认 800ms
+	Poll      time.Duration // 多久扫一遍远端（远端没法监听），默认 10s
 }
 
 // RealtimeHooks 实时同步的进度回调，都在同步 goroutine 里调用，别阻塞。
@@ -25,14 +27,21 @@ type RealtimeHooks struct {
 	OnEvent func(phase, path string) // scan / connect / retry 之类
 }
 
-// Realtime 双向实时同步，一直跑到 opt.Cancel 返回 true（返回 nil）。
+// Realtime 实时同步（支持 push / pull / both，默认双向），一直跑到 opt.Cancel 返回 true（返回 nil）。
 //
-//   - 本地：fsnotify 递归监听，改动合并 Debounce 后跑一轮（只传变化的文件）
-//   - 远端：没有远端 agent，按 Poll 间隔扫一遍，把远端新东西拉回来
+//   - push / both：本地用 fsnotify 递归监听，改动合并 Debounce 后跑一轮
+//   - pull / both：远端没有 agent，按 Poll 间隔扫一遍
 //   - 断线不退出：关掉连接、按 2 秒退避重连，重连期间本地监听还在
 //
 // Delete / Force / DryRun 在实时模式下不生效（实时就是按「大小 + 时间」同步）。
 func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) error {
+	direction := strings.ToLower(strings.TrimSpace(rt.Direction))
+	if direction == "" || direction == "watch" {
+		direction = "both"
+	}
+	if direction != "push" && direction != "pull" && direction != "both" {
+		return errors.New("实时同步方向只能是 push、pull 或 both")
+	}
 	debounce := rt.Debounce
 	if debounce <= 0 {
 		debounce = 800 * time.Millisecond
@@ -51,11 +60,14 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 		return err
 	}
 
-	watcher, err := newRecursiveWatcher(localRoot, opt.Ignore)
-	if err != nil {
-		return err
+	var watcher *recursiveWatcher
+	if direction != "pull" {
+		watcher, err = newRecursiveWatcher(localRoot, opt.Ignore)
+		if err != nil {
+			return err
+		}
+		defer watcher.Close()
 	}
-	defer watcher.Close()
 
 	var (
 		client     *ssh.Client
@@ -104,7 +116,18 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 		if hooks.OnEvent != nil {
 			hooks.OnEvent("scan", "")
 		}
-		res, err := syncBothOnce(localRoot, remoteRoot, sftpClient, transport, opt)
+		var (
+			res Result
+			err error
+		)
+		switch direction {
+		case "push":
+			res, err = syncPushOnce(localRoot, remoteRoot, sftpClient, transport, opt)
+		case "pull":
+			res, err = syncPullOnce(localRoot, remoteRoot, sftpClient, transport, opt)
+		default:
+			res, err = syncBothOnce(localRoot, remoteRoot, sftpClient, transport, opt)
+		}
 		if err == nil {
 			if hooks.OnPass != nil {
 				hooks.OnPass(res)
@@ -136,6 +159,13 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 	heartbeat := time.NewTicker(100 * time.Millisecond)
 	defer heartbeat.Stop()
 
+	var events <-chan fsnotify.Event
+	var errorsCh <-chan error
+	if watcher != nil {
+		events = watcher.Events
+		errorsCh = watcher.Errors
+	}
+
 	var lastLocalEvent time.Time
 	lastPass := time.Now()
 
@@ -155,16 +185,18 @@ func Realtime(cfg Config, opt Options, rt RealtimeOptions, hooks RealtimeHooks) 
 			lastLocalEvent = time.Time{}
 			runPass()
 			// 自己刚写回本地的文件也会触发事件，跑完清一下，别自激
-			watcher.drain()
-		case ev, ok := <-watcher.Events:
+			if watcher != nil {
+				watcher.drain()
+			}
+		case ev, ok := <-events:
 			if !ok {
-				watcher.Events = nil
+				events = nil
 				continue
 			}
 			if ev.Op != 0 {
 				lastLocalEvent = time.Now()
 			}
-		case err, ok := <-watcher.Errors:
+		case err, ok := <-errorsCh:
 			if ok && err != nil && hooks.OnError != nil {
 				hooks.OnError(err)
 			}

@@ -102,6 +102,7 @@ type SyncJob struct {
 	Name        string   `json:"name"`
 	Host        string   `json:"host"`
 	Direction   string   `json:"direction"`
+	Mode        string   `json:"mode"` // once（默认）/ realtime
 	LocalDir    string   `json:"localDir"`
 	RemoteDir   string   `json:"remoteDir"`
 	Ignore      []string `json:"ignore"`
@@ -121,6 +122,7 @@ func (j SyncJob) request() syncRequest {
 		Name:        j.Name,
 		Host:        j.Host,
 		Direction:   j.Direction,
+		Mode:        j.Mode,
 		LocalDir:    j.LocalDir,
 		RemoteDir:   j.RemoteDir,
 		Ignore:      append([]string{}, j.Ignore...),
@@ -132,6 +134,30 @@ func (j SyncJob) request() syncRequest {
 	}
 }
 
+// normalizeSyncDirectionMode 统一方向和同步方式，兼容老配置里的 direction=watch（实时双向）。
+func normalizeSyncDirectionMode(direction, mode string) (string, string) {
+	direction = strings.ToLower(strings.TrimSpace(direction))
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if direction == "watch" {
+		direction = "both"
+		mode = "realtime"
+	}
+	if direction == "" {
+		direction = "push"
+	}
+	if mode == "" {
+		mode = "once"
+	}
+	return direction, mode
+}
+
+func normalizeSyncJob(job *SyncJob) {
+	job.Direction, job.Mode = normalizeSyncDirectionMode(job.Direction, job.Mode)
+	if job.Mode == "realtime" {
+		job.DryRun = false
+	}
+}
+
 func loadSyncJobs() []SyncJob {
 	list := make([]SyncJob, 0, 8)
 	raw, ok, err := kv.Get(syncJobsKey)
@@ -140,6 +166,9 @@ func loadSyncJobs() []SyncJob {
 	}
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
 		return []SyncJob{}
+	}
+	for i := range list {
+		normalizeSyncJob(&list[i])
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list
@@ -203,7 +232,8 @@ type syncStatus struct {
 	State      string   `json:"state"` // idle / scanning / syncing / deleting / done / canceled / error
 	Name       string   `json:"name"`  // 任务名（常用任务来的才有）
 	Host       string   `json:"host"`
-	Direction  string   `json:"direction"` // push / pull
+	Direction  string   `json:"direction"` // push / pull / both
+	Mode       string   `json:"mode"`      // once / realtime
 	LocalDir   string   `json:"localDir"`
 	RemoteDir  string   `json:"remoteDir"`
 	DryRun     bool     `json:"dryRun"`
@@ -265,7 +295,8 @@ func logSync(format string, args ...any) {
 type syncRequest struct {
 	Name        string   `json:"name"` // 任务名：从「常用任务」列表点开始时传名字
 	Host        string   `json:"host"`
-	Direction   string   `json:"direction"` // push（默认）/ pull / both / watch
+	Direction   string   `json:"direction"` // push（默认）/ pull / both
+	Mode        string   `json:"mode"`      // once（默认）/ realtime
 	LocalDir    string   `json:"localDir"`
 	RemoteDir   string   `json:"remoteDir"`
 	Ignore      []string `json:"ignore"`
@@ -293,6 +324,9 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 			if req.Direction == "" {
 				req.Direction = stored.Direction
 			}
+			if req.Mode == "" {
+				req.Mode = stored.Mode
+			}
 			if req.LocalDir == "" {
 				req.LocalDir = stored.LocalDir
 			}
@@ -313,11 +347,16 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 			req.DryRun = req.DryRun || stored.DryRun
 		}
 	}
-	if req.Direction == "" {
-		req.Direction = "push"
+	req.Direction, req.Mode = normalizeSyncDirectionMode(req.Direction, req.Mode)
+	if req.Direction != "push" && req.Direction != "pull" && req.Direction != "both" {
+		return syncStatus{}, fmt.Errorf("方向只能是 push、pull 或 both")
 	}
-	if req.Direction != "push" && req.Direction != "pull" && req.Direction != "both" && req.Direction != "watch" {
-		return syncStatus{}, fmt.Errorf("方向只能是 push、pull、both 或 watch")
+	if req.Mode != "once" && req.Mode != "realtime" {
+		return syncStatus{}, fmt.Errorf("同步方式只能是一次（once）或实时（realtime）")
+	}
+	if req.Mode == "realtime" {
+		req.DryRun = false
+		req.PollSec = watchPollSec(req)
 	}
 	if req.Host == "" {
 		return syncStatus{}, fmt.Errorf("先选一台远端主机")
@@ -355,6 +394,7 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 		Name:      req.Name,
 		Host:      host.Name,
 		Direction: req.Direction,
+		Mode:      req.Mode,
 		LocalDir:  req.LocalDir,
 		RemoteDir: req.RemoteDir,
 		DryRun:    req.DryRun,
@@ -363,23 +403,36 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 		Log:       []string{},
 		Files:     []string{},
 	}
-	if req.Direction == "watch" {
+	if req.Mode == "realtime" {
 		syncJob.status.State = "watching"
 		syncJob.status.Phase = "watch"
 	}
 	status := syncJob.status
 	syncJob.Unlock()
 
-	if req.Direction == "watch" {
-		logSync("开始实时同步：%s ↔ %s（%s）", req.LocalDir, req.RemoteDir, host.Name)
-		logSync("本地改动马上推，远端按 %d 秒轮询拉；一直跑到点「停止」", watchPollSec(req))
+	if req.Mode == "realtime" {
+		arrow := "↔"
+		if req.Direction == "push" {
+			arrow = "→"
+		} else if req.Direction == "pull" {
+			arrow = "←"
+		}
+		logSync("开始实时同步：%s %s %s（%s）", req.LocalDir, arrow, req.RemoteDir, host.Name)
+		switch req.Direction {
+		case "pull":
+			logSync("按 %d 秒轮询远端，有新改动就拉回本地；一直跑到点「停止」", watchPollSec(req))
+		case "push":
+			logSync("本地改动马上推，按 %d 秒轮询兜底检查；一直跑到点「停止」", watchPollSec(req))
+		default:
+			logSync("本地改动马上推，远端按 %d 秒轮询拉；一直跑到点「停止」", watchPollSec(req))
+		}
 	} else {
 		logSync("开始同步：%s → %s（%s，%s）", req.LocalDir, req.RemoteDir, host.Name, directionLabel(req.Direction))
 	}
-	if req.DryRun && req.Direction != "watch" {
+	if req.DryRun && req.Mode != "realtime" {
 		logSync("DryRun：只统计，不会真的改文件")
 	}
-	if req.Direction == "both" {
+	if req.Mode == "once" && req.Direction == "both" {
 		logSync("双向：两边缺的互补，同名按修改时间新的赢；「删除多余」和「强制重传」在双向里不生效")
 	}
 
@@ -388,7 +441,7 @@ func startSyncRun(req syncRequest) (syncStatus, error) {
 }
 
 func runSyncJob(req syncRequest, host SyncHost, stop chan struct{}) {
-	if req.Direction == "watch" {
+	if req.Mode == "realtime" {
 		runRealtimeJob(req, host, stop)
 		return
 	}
@@ -636,7 +689,11 @@ func runRealtimeJob(req syncRequest, host SyncHost, stop chan struct{}) {
 		OnEvent: func(phase, message string) {
 			switch phase {
 			case "connect":
-				logSync("已连上远端，开始盯着本地改动")
+				if req.Direction == "pull" {
+					logSync("已连上远端，开始按间隔检查远端改动")
+				} else {
+					logSync("已连上远端，开始盯着本地改动")
+				}
 			case "retry":
 				if message != "" {
 					logSync("%s", message)
@@ -646,7 +703,7 @@ func runRealtimeJob(req syncRequest, host SyncHost, stop chan struct{}) {
 	}
 
 	err := csy_remote_sync_util.Realtime(host.config(), opt,
-		csy_remote_sync_util.RealtimeOptions{Poll: time.Duration(poll) * time.Second}, hooks)
+		csy_remote_sync_util.RealtimeOptions{Poll: time.Duration(poll) * time.Second, Direction: req.Direction}, hooks)
 
 	finished := time.Now().Format("2006-01-02 15:04:05")
 	updateSync(func(s *syncStatus) {
@@ -840,6 +897,8 @@ func mountSyncAPI(g *gin.RouterGroup) {
 		job.LocalDir = strings.TrimSpace(job.LocalDir)
 		job.RemoteDir = strings.TrimSpace(job.RemoteDir)
 		job.Direction = strings.ToLower(strings.TrimSpace(job.Direction))
+		job.Mode = strings.ToLower(strings.TrimSpace(job.Mode))
+		job.Direction, job.Mode = normalizeSyncDirectionMode(job.Direction, job.Mode)
 		if job.Name == "" {
 			c.SendJsonErr("任务名必填（一条任务一个名字，可存多条）")
 			return
@@ -860,18 +919,22 @@ func mountSyncAPI(g *gin.RouterGroup) {
 			c.SendJsonErr("远端目录必填")
 			return
 		}
-		if job.Direction == "" {
-			job.Direction = "push"
+		if job.Direction != "push" && job.Direction != "pull" && job.Direction != "both" {
+			c.SendJsonErr("方向只能是 push、pull 或 both")
+			return
 		}
-		if job.Direction != "push" && job.Direction != "pull" && job.Direction != "both" && job.Direction != "watch" {
-			c.SendJsonErr("方向只能是 push、pull、both 或 watch")
+		if job.Mode != "once" && job.Mode != "realtime" {
+			c.SendJsonErr("同步方式只能是一次（once）或实时（realtime）")
 			return
 		}
 		if job.Concurrency <= 0 {
 			job.Concurrency = 4
 		}
-		if job.Direction == "watch" && job.PollSec < 2 {
-			job.PollSec = 10
+		if job.Mode == "realtime" {
+			job.DryRun = false
+			if job.PollSec < 2 {
+				job.PollSec = 10
+			}
 		}
 		old, _ := findSyncJob(job.Name)
 		job.LastRunAt = old.LastRunAt

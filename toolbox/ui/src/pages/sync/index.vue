@@ -199,7 +199,8 @@ const jobsLoading = ref(false)
 const jobColumns = [
   { key: 'name', label: '任务名', width: 150 },
   { key: 'host', label: '远端主机', width: 130 },
-  { key: 'direction', label: '方向', width: 150 },
+  { key: 'direction', label: '方向', width: 135 },
+  { key: 'mode', label: '方式', width: 95 },
   { key: 'localDir', label: '本地目录', minWidth: 180 },
   { key: 'remoteDir', label: '远端目录', minWidth: 180 },
   { key: 'last', label: '上次', width: 130 },
@@ -214,6 +215,7 @@ function jobSnap(row) {
     String(row?.name || '').trim(),
     row?.host || '',
     row?.direction || 'push',
+    row?.mode || 'once',
     String(row?.localDir || '').trim(),
     String(row?.remoteDir || '').trim(),
     row?.ignoreText ?? '',
@@ -226,16 +228,21 @@ function jobSnap(row) {
 }
 
 function makeJobRow(j = {}, isNew = false, uidValue = '') {
+  // 兼容老配置：direction=watch 等价于「双向 + 实时」
+  const legacyWatch = j.direction === 'watch'
+  const direction = legacyWatch ? 'both' : (j.direction || 'push')
+  const mode = legacyWatch || j.mode === 'realtime' ? 'realtime' : 'once'
   const row = {
     name: j.name || '',
     host: j.host || '',
-    direction: j.direction || 'push',
+    direction,
+    mode,
     localDir: j.localDir || '',
     remoteDir: j.remoteDir || '',
     ignoreText: Array.isArray(j.ignore) ? j.ignore.join('\n') : String(j.ignoreText ?? j.ignore ?? ''),
     delete: !!j.delete,
     force: !!j.force,
-    dryRun: j.direction === 'watch' ? false : !!j.dryRun,
+    dryRun: mode === 'realtime' ? false : !!j.dryRun,
     concurrency: j.concurrency || 4,
     pollSec: j.pollSec || 10,
     lastRunAt: j.lastRunAt || '',
@@ -255,6 +262,7 @@ function newJobRow() {
   return makeJobRow({
     host: hosts.value[0]?.name || '',
     direction: 'push',
+    mode: 'once',
     ignore: ['*.log', 'tmp/**', 'node_modules', '.git'],
     dryRun: true,
     concurrency: 4,
@@ -319,6 +327,7 @@ async function doSaveJobRow(row, opts = {}) {
   row.name = String(row.name || '').trim()
   row.host = String(row.host || '').trim()
   row.direction = row.direction || 'push'
+  row.mode = row.mode === 'realtime' ? 'realtime' : 'once'
   row.localDir = String(row.localDir || '').trim()
   row.remoteDir = String(row.remoteDir || '').trim()
   row.ignoreText = parseIgnore(row.ignoreText).join('\n')
@@ -327,9 +336,9 @@ async function doSaveJobRow(row, opts = {}) {
   row.dryRun = !!row.dryRun
   row.concurrency = Number(row.concurrency) || 4
   row.pollSec = Number(row.pollSec) || 10
-  if (row.direction === 'watch') row.dryRun = false
+  if (row.mode === 'realtime') row.dryRun = false
   const payload = {
-    name: row.name, host: row.host, direction: row.direction,
+    name: row.name, host: row.host, direction: row.direction, mode: row.mode,
     localDir: row.localDir, remoteDir: row.remoteDir,
     ignore: parseIgnore(row.ignoreText),
     delete: row.delete, force: row.force, dryRun: row.dryRun,
@@ -384,7 +393,11 @@ async function saveJobRow(row, opts = {}) {
 }
 
 function onDirectionChange(row) {
-  if (row.direction === 'watch') row.dryRun = false
+  saveJobRow(row)
+}
+
+function onModeChange(row) {
+  if (row.mode === 'realtime') row.dryRun = false
   saveJobRow(row)
 }
 
@@ -395,7 +408,7 @@ async function startJob(row) {
     return
   }
   if (!(await saveJobRow(row, { warn: true }))) return
-  if (row.delete && !row.dryRun && row.direction !== 'both' && row.direction !== 'watch') {
+  if (row.delete && !row.dryRun && row.direction !== 'both' && row.mode !== 'realtime') {
     try {
       await ElMessageBox.confirm('勾了「删除目标端多出来的文件」，会真的删远端/本地文件，确定？', '小心', { type: 'warning' })
     } catch (e) {
@@ -456,7 +469,7 @@ function jobStateTag(s) {
 const stopping = ref(false)
 
 const status = reactive({
-  name: '', running: false, state: 'idle', host: '', direction: 'push',
+  name: '', running: false, state: 'idle', host: '', direction: 'push', mode: 'once',
   localDir: '', remoteDir: '', dryRun: false,
   phase: '', path: '', index: 0, total: 0, bytes: 0, totalBytes: 0,
   uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, passes: 0, lastPass: '', transport: '',
@@ -516,12 +529,17 @@ const stateTag = computed(() => {
   return 'info'
 })
 
-const directionText = computed(() => directionOf(status.direction))
+const directionText = computed(() => directionOf(status.direction, status.mode))
 
-function directionOf(d) {
-  return ({
-    push: '本地 → 远端', pull: '远端 → 本地', both: '双向', watch: '实时双向',
+function directionOf(d, mode) {
+  if (d === 'watch') return '实时双向'
+  const base = ({
+    push: '本地 → 远端', pull: '远端 → 本地', both: '双向',
   }[d] || d || '—')
+  if (mode === 'realtime') {
+    return d === 'both' ? '实时双向' : base + '（实时）'
+  }
+  return base
 }
 
 function transportOf(kind) {
@@ -532,8 +550,8 @@ function transportOf(kind) {
   }[kind] || kind)
 }
 
-const isWatch = computed(() => status.direction === 'watch' || status.state === 'watching' ||
-  (status.state === 'stopped' && status.passes > 0))
+const isWatch = computed(() => status.mode === 'realtime' || status.direction === 'watch' ||
+  status.state === 'watching' || (status.state === 'stopped' && status.passes > 0))
 
 const percent = computed(() => (status.total > 0 ? Math.min(100, Math.round((status.index * 100) / status.total)) : 0))
 
@@ -740,8 +758,13 @@ onUnmounted(stopWatch)
             <el-select v-model="row.direction" style="width: 100%" @change="onDirectionChange(row)">
               <el-option label="本地 → 远端" value="push"></el-option>
               <el-option label="远端 → 本地" value="pull"></el-option>
-              <el-option label="双向（一次）" value="both"></el-option>
-              <el-option label="实时双向" value="watch"></el-option>
+              <el-option label="双向" value="both"></el-option>
+            </el-select>
+          </template>
+          <template #cell-mode="{ row }">
+            <el-select v-model="row.mode" style="width: 100%" @change="onModeChange(row)">
+              <el-option label="一次" value="once"></el-option>
+              <el-option label="实时" value="realtime"></el-option>
             </el-select>
           </template>
           <template #cell-localDir="{ row }">
@@ -778,30 +801,42 @@ onUnmounted(stopWatch)
               <div class="field span-2">
                 <span>选项</span>
                 <div class="option-line">
-                  <el-checkbox v-model="row.dryRun" :disabled="row.direction === 'watch'"
+                  <el-checkbox v-model="row.dryRun" :disabled="row.mode === 'realtime'"
                                @change="saveJobRow(row)">DryRun（只统计，不动文件）</el-checkbox>
-                  <el-checkbox v-model="row.force" :disabled="row.direction === 'both' || row.direction === 'watch'"
+                  <el-checkbox v-model="row.force" :disabled="row.mode === 'realtime' || row.direction === 'both'"
                                @change="saveJobRow(row)">强制重传（不比大小 / 时间）</el-checkbox>
-                  <el-checkbox v-model="row.delete" :disabled="row.direction === 'both' || row.direction === 'watch'"
+                  <el-checkbox v-model="row.delete" :disabled="row.mode === 'realtime' || row.direction === 'both'"
                                @change="saveJobRow(row)">删除目标端多出来的文件</el-checkbox>
                   <span class="inline-label">并发</span>
                   <el-input-number v-model="row.concurrency" :min="1" :max="16" size="small"
                                    style="width: 100px" @change="saveJobRow(row)" />
-                  <template v-if="row.direction === 'watch'">
-                    <span class="inline-label">远端轮询间隔（秒）</span>
+                  <template v-if="row.mode === 'realtime'">
+                    <span class="inline-label">轮询间隔（秒）</span>
                     <el-input-number v-model="row.pollSec" :min="2" :max="300" size="small"
                                      style="width: 100px" @change="saveJobRow(row)" />
                   </template>
                 </div>
               </div>
-              <template v-if="row.direction === 'watch'">
+              <template v-if="row.mode === 'realtime'">
                 <div class="tip span-2" style="margin-top: 0">
-                  实时双向：本地文件一改就推（fsnotify 监听，改动合并 0.8 秒），远端按轮询间隔扫一遍把新文件拉回来。
-                  会一直跑，直到点「停止」；断线自动重连。「DryRun / 强制重传 / 删除多余」在实时模式下不生效，
-                  一边删了文件不会传到另一边。
+                  <template v-if="row.direction === 'push'">
+                    实时推送：本地文件一改就推（fsnotify 监听，改动合并 0.8 秒），并按轮询间隔做一次兜底检查。
+                    会一直跑，直到点「停止」；断线自动重连。「DryRun / 强制重传 / 删除多余」在实时模式下不生效，
+                    一边删了文件不会传到另一边。
+                  </template>
+                  <template v-else-if="row.direction === 'pull'">
+                    实时拉取：远端没有 agent，按轮询间隔扫一遍把远端新文件和改动拉回本地。
+                    会一直跑，直到点「停止」；断线自动重连。「DryRun / 强制重传 / 删除多余」在实时模式下不生效，
+                    一边删了文件不会传到另一边。
+                  </template>
+                  <template v-else>
+                    实时双向：本地文件一改就推（fsnotify 监听，改动合并 0.8 秒），远端按轮询间隔扫一遍把新文件拉回来。
+                    会一直跑，直到点「停止」；断线自动重连。「DryRun / 强制重传 / 删除多余」在实时模式下不生效，
+                    一边删了文件不会传到另一边。
+                  </template>
                 </div>
               </template>
-              <template v-if="row.direction === 'both'">
+              <template v-if="row.mode === 'once' && row.direction === 'both'">
                 <div class="tip span-2" style="margin-top: 0">
                   双向同步：两边各自缺的文件补到对面，同名文件比修改时间、新的覆盖旧的（时间一样但大小不同时以本地为准）。
                   不做删除——「一边删了」不会传到另一边；「强制重传 / 删除多余」在双向里不生效。
@@ -861,7 +896,7 @@ onUnmounted(stopWatch)
       <pre ref="logBox" class="log log-full">{{ status.log.length ? status.log.join('\n') : '还没有日志' }}</pre>
       <template #footer>
         <el-button type="danger" plain :loading="stopping" :disabled="!status.running" @click="stopSync">
-          {{ status.direction === 'watch' ? '停止' : '取消' }}
+          {{ isWatch ? '停止' : '取消' }}
         </el-button>
         <el-button @click="copyLog" :disabled="!status.log.length">复制全部</el-button>
         <el-button type="primary" @click="logVisible = false">关闭</el-button>

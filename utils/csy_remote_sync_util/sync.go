@@ -548,6 +548,185 @@ func syncBothOnce(localRoot, remoteRoot string, sftpClient remoteFS, transport s
 	return result, nil
 }
 
+// syncPushOnce 在已经连好的远端连接上跑一轮单向推送（实时推送会反复调用它）。
+func syncPushOnce(localRoot, remoteRoot string, sftpClient remoteFS, transport string, opt Options) (Result, error) {
+	start := time.Now()
+
+	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
+	if err != nil {
+		return Result{}, err
+	}
+	remoteFiles, remoteDirs, err := scanRemote(sftpClient, remoteRoot, opt.Ignore)
+	if err != nil {
+		return Result{}, err
+	}
+
+	result := Result{Uploaded: make([]string, 0, len(localFiles)), Transport: transport}
+	for dir := range localDirs {
+		target := path.Join(remoteRoot, dir)
+		if remoteDirs[dir] {
+			continue
+		}
+		if err := sftpClient.MkdirAll(target); err != nil {
+			return result, fmt.Errorf("远端建目录失败 %s：%w", target, err)
+		}
+	}
+
+	type job struct {
+		rel  string
+		info fs.FileInfo
+	}
+	todo := make([]job, 0, len(localFiles))
+	for rel, info := range localFiles {
+		if needTransfer(info, remoteFiles[rel], remoteFiles[rel] != nil) {
+			todo = append(todo, job{rel: rel, info: info})
+		} else {
+			result.Skipped++
+		}
+	}
+	sort.Slice(todo, func(i, j int) bool { return todo[i].rel < todo[j].rel })
+	var totalBytes int64
+	for _, item := range todo {
+		totalBytes += item.info.Size()
+	}
+
+	if len(todo) > 0 {
+		concurrency := opt.Concurrency
+		if concurrency <= 0 {
+			concurrency = 4
+		}
+		var (
+			mu       sync.Mutex
+			wg       sync.WaitGroup
+			sem      = make(chan struct{}, concurrency)
+			firstErr error
+			sent     int64
+			done     int
+		)
+		for _, item := range todo {
+			item := item
+			if canceled(opt) {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if canceled(opt) {
+					return
+				}
+				src := filepath.Join(localRoot, filepath.FromSlash(item.rel))
+				dst := path.Join(remoteRoot, item.rel)
+				if err := uploadFile(sftpClient, src, dst, item.info.Mode(), item.info.ModTime()); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("上传 %s 失败：%w", item.rel, err)
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				result.Uploaded = append(result.Uploaded, item.rel)
+				result.Bytes += item.info.Size()
+				sent += item.info.Size()
+				done++
+				index, bytes := done, sent
+				mu.Unlock()
+				reportProgress(opt.Progress, Progress{
+					Phase: "upload", Path: item.rel, Index: index, Total: len(todo),
+					Bytes: bytes, TotalBytes: totalBytes,
+				})
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			result.Elapsed = time.Since(start)
+			return result, firstErr
+		}
+		if canceled(opt) {
+			result.Elapsed = time.Since(start)
+			return result, ErrCanceled
+		}
+	}
+
+	sort.Strings(result.Uploaded)
+	result.Elapsed = time.Since(start)
+	reportProgress(opt.Progress, Progress{Phase: "done", Index: len(result.Uploaded), Total: len(todo)})
+	return result, nil
+}
+
+// syncPullOnce 在已经连好的远端连接上跑一轮单向拉取（实时拉取会反复调用它）。
+func syncPullOnce(localRoot, remoteRoot string, sftpClient remoteFS, transport string, opt Options) (Result, error) {
+	start := time.Now()
+
+	remoteFiles, remoteDirs, err := scanRemote(sftpClient, remoteRoot, opt.Ignore)
+	if err != nil {
+		return Result{}, err
+	}
+	localFiles, localDirs, err := scanLocal(localRoot, opt.Ignore, opt.Progress)
+	if err != nil {
+		return Result{}, err
+	}
+
+	result := Result{Downloaded: make([]string, 0, len(remoteFiles)), Transport: transport}
+	for dir := range remoteDirs {
+		target := filepath.Join(localRoot, filepath.FromSlash(dir))
+		if localDirs[dir] {
+			continue
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return result, fmt.Errorf("本地建目录失败 %s：%w", target, err)
+		}
+	}
+
+	type job struct {
+		rel  string
+		info fs.FileInfo
+	}
+	todo := make([]job, 0, len(remoteFiles))
+	for rel, info := range remoteFiles {
+		if needTransfer(info, localFiles[rel], localFiles[rel] != nil) {
+			todo = append(todo, job{rel: rel, info: info})
+		} else {
+			result.Skipped++
+		}
+	}
+	sort.Slice(todo, func(i, j int) bool { return todo[i].rel < todo[j].rel })
+	var totalBytes int64
+	for _, item := range todo {
+		totalBytes += item.info.Size()
+	}
+
+	for index, item := range todo {
+		if canceled(opt) {
+			result.Elapsed = time.Since(start)
+			return result, ErrCanceled
+		}
+		src := path.Join(remoteRoot, item.rel)
+		dst := filepath.Join(localRoot, filepath.FromSlash(item.rel))
+		if err := downloadFile(sftpClient, src, dst, item.info.Mode()); err != nil {
+			result.Elapsed = time.Since(start)
+			return result, fmt.Errorf("下载 %s 失败：%w", item.rel, err)
+		}
+		if err := os.Chtimes(dst, time.Now(), item.info.ModTime()); err != nil {
+			// 时间戳设不上不影响同步结果，下次可能重拉而已
+			_ = err
+		}
+		result.Downloaded = append(result.Downloaded, item.rel)
+		result.Bytes += item.info.Size()
+		reportProgress(opt.Progress, Progress{
+			Phase: "download", Path: item.rel, Index: index + 1, Total: len(todo),
+			Bytes: result.Bytes, TotalBytes: totalBytes,
+		})
+	}
+
+	sort.Strings(result.Downloaded)
+	result.Elapsed = time.Since(start)
+	reportProgress(opt.Progress, Progress{Phase: "done", Index: len(result.Downloaded), Total: len(todo)})
+	return result, nil
+}
+
 // scanLocal 扫本地目录，返回「相对路径 → 文件信息」和目录列表。
 func scanLocal(root string, ignores []string, progress func(Progress)) (map[string]fs.FileInfo, map[string]bool, error) {
 	files := make(map[string]fs.FileInfo, 64)

@@ -29,25 +29,45 @@ async function loadBuild() {
   }
 }
 
-// 把当前标签同步给父页面（面板用 iframe 嵌它）：父页面把 path 记进自己的 URL，
-// 刷新面板时再按它恢复，切换标签就不会被打回环境变量页。
-function notifyParent(path) {
+// 顶部标签由 csy 自己管理：最后停留的标签记在本机 localStorage，
+// 面板刷新后没有带 hash 时自动恢复，不再需要父页面记 ?tab=。
+const LAST_TAB_KEY = 'csy_toolbox_last_tab'
+
+function loadLastTab() {
   try {
-    window.parent?.postMessage({ type: 'csy-toolbox-route', path }, '*')
+    const saved = String(localStorage.getItem(LAST_TAB_KEY) || '')
+    return tabs.some(tab => tab.path === saved) ? saved : ''
   } catch (e) {
-    // 不是 iframe 或跨域时忽略
+    return ''
+  }
+}
+
+function saveLastTab(path) {
+  if (!tabs.some(tab => tab.path === path)) return
+  try {
+    localStorage.setItem(LAST_TAB_KEY, path)
+  } catch (e) {
+    // 隐私模式等场景写不进去就忽略
   }
 }
 
 watch(() => route.path, path => {
-  if (ready.value && path && path !== '/') notifyParent(path)
+  if (!ready.value || !path || path === '/') return
+  saveLastTab(path)
 })
 
 onMounted(async () => {
-  // 等 hash 路由解析完再报路径，否则初始的 "/" 会被父页面当成默认页覆盖掉 URL 参数
+  const initialHash = window.location.hash
   await router.isReady()
+  // 没有显式 hash（或就是根路径）时，恢复上次停留的标签
+  if (initialHash === '' || initialHash === '#' || initialHash === '#/') {
+    const saved = loadLastTab()
+    if (saved && route.path !== saved) {
+      await router.replace(saved)
+    }
+  }
   ready.value = true
-  notifyParent(route.path)
+  if (route.path && route.path !== '/') saveLastTab(route.path)
   loadBuild()
 })
 </script>
